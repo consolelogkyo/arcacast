@@ -2,7 +2,7 @@
 
 Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz).
 
-## Não lançado
+## v1.1.1 (2026-12-02) — Redimensionar sem queda, ABR sem rebaixar à toa e aviso da câmera
 
 ### Transmissão que não trava ao redimensionar a janela
 - **"Parâmetro incorreto (0x80070057)" ao aumentar a janela:** no quadro em que a janela transmitida cresce (ex.: vídeo do navegador entrando em tela cheia, 1920×1032 → 1920×1080), o WGC já informa o tamanho novo, mas a textura ainda é a do pool antigo. O conversor lia fora dela, a GPU recusava e a transmissão caía e era recriada (vídeo parado 2–10 s, às vezes seguido de travamento do encoder). Agora o tamanho usado é limitado ao da textura (`wgc.rs`). Medido com uma janela de teste mudando de tamanho a cada 3 s por 40 s: antes 1 erro a cada aumento, agora nenhum, ~57 fps estáveis.

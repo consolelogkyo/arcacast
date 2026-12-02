@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "arca-capture"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "jpeg-encoder",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "arca-cli"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "arca-capture",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "arca-codec"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "opus",
@@ -188,7 +188,7 @@ version = "0.1.0"
 
 [[package]]
 name = "arca-engine"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "arca-capture",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "arca-net"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "arca-proto",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "arca-proto"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "postcard",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "arcacast"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "arca-capture",

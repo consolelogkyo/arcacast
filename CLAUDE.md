@@ -1,6 +1,6 @@
 # CLAUDE.md — Guia de Contexto e Decisões Técnicas do ArcaCast
 
-Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.1.0)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
+Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.1.1)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
 
 > **Regra de handoff:** toda mudança relevante atualiza **este arquivo** (o porquê) e o **`docs/CHANGELOG.md`** (o quê, versão mais nova no topo). Antes de mexer, leia os dois e confirme o estado real compilando e testando (comandos na seção 4).
 
@@ -13,7 +13,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 
 ---
 
-## 2. Histórico de Modificações (v0.2 → v1.1.0) e Por Que Foram Feitas
+## 2. Histórico de Modificações (v0.2 → v1.1.1) e Por Que Foram Feitas
 
 ### A. Prévia Local do Host em 60 FPS (Zero-Copy) & Corte de Carga em GPU/CPU (v0.3.0)
 - **Problema na v0.2:** A prévia de quem transmitia era gerada a **1 FPS** copiando a textura nativa inteira (8–33 MB) para RAM com `CopyResource` + `Map(D3D11_MAP_READ)` síncrono dentro da thread crítica `arca-video`, com downscale e JPEG na CPU e Base64 via JSON IPC. Retorno visual travado e *pipeline stalls* de GPU a cada 1 s.
@@ -110,7 +110,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - **Bitrate da 720p segue a original:** ~45 % do bitrate *atual* da original (entre 2 e 4,5 Mbps, nunca acima de 3/4 dela), ajustado ao vivo (`OnDemandLayer::set_kbps`). Antes era fixado na criação a partir do alvo e podia passar da original quando o ABR a reduzia por upload fraco.
 - A UI recebe `quality: 'original' | 'medium' | 'economy'` e `autoLayer` (antes `economy`/`autoEconomy`). `quality` é a camada **recebida**: quando o host serve uma camada diferente da pedida, manda `LayerChanged { auto: false }` (no `Hello` e no `SetLayer`), e o selo/menu seguem ela; a preferência do espectador fica no `localStorage` para a próxima conexão.
 
-### M. Correções depois da 1.1.0 (não lançado)
+### M. v1.1.1 — Correções depois da 1.1.0
 - **Janela que cresce (`wgc.rs`):** no quadro do redimensionamento, `ContentSize` já é o tamanho novo e a textura ainda é do pool antigo. O tamanho entregue é limitado ao da textura; sem isso o `VideoProcessorBlt` recebia um retângulo maior que a textura e falhava com `E_INVALIDARG`, derrubando o pipeline. Caso real: vídeo do navegador alternando tela cheia (1920×1032 ↔ 1920×1080), com dezenas de quedas por live.
 - **`video_thread`:** a contagem de falhas zera se o pipeline rodou `HEALTHY_RUN` (30 s); antes, depois de 4 quedas espaçadas, toda queda esperava 10 s.
 - **Descarte ≠ espera de keyframe (`media.rs`):** `ViewerSlot::resync_loss` diz se o `resync` atual veio de perda (fila cheia ou `RequestKeyframe`). Só então os quadros pulados somam em `dropped`. Entrada, troca de camada (ABR, manual ou 720p sumindo) não contam. Sem isso o ABR rebaixava em cascata 2 s depois de cada troca.
