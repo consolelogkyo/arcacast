@@ -86,7 +86,7 @@ const host = (): HostStatus | null => mockHosting ? ({
   width: 1920, height: 1080, encoder: 'AMDh264Encoder', fps: 59.9, sourceFps: 60,
   kbps: 6800, targetKbps: 7000, effectiveKbps: 7000, abrActive: false,
   encodeMs: 4.8, keyframes: 3, economyActive: false, economyKbps: 0, mediumActive: false, mediumKbps: 0,
-  error: null, sourcePaused: false,
+  error: null, errorKind: null, sourcePaused: false,
   audio: [{ name: 'Google Chrome', peak: wave(3) }],
   members: [
     { id: '1', name: 'Babi', color: '#C792EA', via: null, quality: 'original', direct: true, rttMs: 14, kbps: 6750 },
@@ -106,6 +106,15 @@ if (typeof location !== 'undefined' && location.search.includes('auto720')) {
 } else if (typeof location !== 'undefined' && location.search.includes('autoeco')) {
   Object.assign(viewer, { quality: 'economy', autoLayer: true });
 }
+// Pré-visualização dos avisos de câmera de quem transmite: ?campriv ou ?cambusy na URL.
+const CAMERA_PREVIEW = typeof location === 'undefined' ? null
+  : location.search.includes('campriv') ? {
+    error: 'O Windows está bloqueando a câmera. Libere em Configurações > Privacidade e segurança > Câmera ("Acesso à câmera" e "Permitir que aplicativos da área de trabalho acessem a câmera").',
+    errorKind: 'camera_privacy' as const,
+  } : location.search.includes('cambusy') ? {
+    error: 'A câmera não ligou: outro app (Discord, Teams, navegador, app Câmera) pode estar usando ela. Feche o outro app; a transmissão tenta de novo sozinha.',
+    errorKind: 'camera_busy' as const,
+  } : null;
 let closeAction = 'ask';
 let roomPassword: string | null = null;
 let autoUpdate = true;
@@ -170,7 +179,7 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
     case 'stop_host': mockHosting = false; activeStreams.delete('preview'); return null;
     case 'subscribe_host_preview': void mockStreamFeed('preview', args); return null;
     case 'stop_host_preview': activeStreams.delete('preview'); return null;
-    case 'host_status': return host();
+    case 'host_status': return CAMERA_PREVIEW ? { ...host(), ...CAMERA_PREVIEW } : host();
     case 'respond_join': pending = pending.filter((p) => p.id !== args.id); return null;
     case 'viewer_status': return viewer;
     case 'watch': void mockStreamFeed(String(args.code ?? 'watch'), args); return null;

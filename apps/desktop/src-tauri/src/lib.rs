@@ -99,6 +99,7 @@ pub fn run() {
             commands::log_ui,
             commands::diagnostics,
             commands::open_logs,
+            commands::open_camera_privacy,
             commands::install_update,
             commands::get_auto_update,
             commands::set_auto_update,

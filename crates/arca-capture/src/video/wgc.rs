@@ -9,7 +9,7 @@ use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -116,11 +116,17 @@ impl ScreenCapture {
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let time = frame.SystemRelativeTime()?.Duration;
-        // A textura do pool pode ser maior que o conteúdo; usamos só o retângulo válido.
+        // A textura do pool pode ser maior que o conteúdo; usamos só o retângulo válido. No quadro em que
+        // a janela cresce, o conteúdo já tem o tamanho novo, mas a textura ainda é do pool antigo: sem
+        // limitar ao tamanho dela, o conversor lia fora da textura e a GPU recusava com "Parâmetro
+        // incorreto" (0x80070057), derrubando o vídeo por 2–10 s a cada vez que a janela crescia
+        // (ex.: vídeo do navegador entrando em tela cheia).
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
         Ok(Some(CapturedFrame {
             texture,
-            width: content.Width.max(1) as u32,
-            height: content.Height.max(1) as u32,
+            width: (content.Width.max(1) as u32).min(desc.Width.max(1)),
+            height: (content.Height.max(1) as u32).min(desc.Height.max(1)),
             system_time_100ns: time,
             _frame: Some(frame),
         }))

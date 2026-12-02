@@ -389,7 +389,12 @@ function LocalPreviewTile({
         <div className="tile-banner">
           <span style={{ color: 'var(--accent)' }}>●</span>
           <span className="grow">{problem}</span>
-          {hostStatus?.error && <button className="btn sm" onClick={onEdit}>Trocar janela</button>}
+          {hostStatus?.errorKind === 'camera_privacy' && (
+            <button className="btn sm" onClick={() => void api.openCameraPrivacy()}>Abrir configurações da câmera</button>
+          )}
+          {hostStatus?.error && (
+            <button className="btn sm" onClick={onEdit}>{hostStatus.errorKind ? 'Trocar fonte' : 'Trocar janela'}</button>
+          )}
         </div>
       )}
 

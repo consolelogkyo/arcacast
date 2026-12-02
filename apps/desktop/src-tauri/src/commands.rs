@@ -812,7 +812,7 @@ pub fn host_status(state: State<'_, AppState>) -> Option<Value> {
         "encodeMs": s.encode_ms, "keyframes": s.keyframes,
         "economyActive": s.economy_active, "economyKbps": s.economy_kbps,
         "mediumActive": s.medium_active, "mediumKbps": s.medium_kbps,
-        "error": s.error, "sourcePaused": s.source_paused,
+        "error": s.error, "errorKind": s.error_kind, "sourcePaused": s.source_paused,
         "audio": s.audio_peaks.iter().map(|(n, p)| json!({"name": n, "peak": p})).collect::<Vec<_>>(),
         "members": members_json(&members).into_iter().map(|mut m| {
             if let Some((kbps, dropped, blocked)) = m["id"].as_str().and_then(|id| kbps_by_id.get(id)) {
@@ -1221,6 +1221,12 @@ pub async fn diagnostics(state: State<'_, AppState>, ui: Option<String>) -> CmdR
     r.push_str("\n[Log]\n");
     r.push_str(&crate::logging::tail(150));
     Ok(r)
+}
+
+/// Abre Configurações > Privacidade e segurança > Câmera (aviso de câmera bloqueada).
+#[tauri::command]
+pub fn open_camera_privacy() {
+    let _ = std::process::Command::new("explorer").arg("ms-settings:privacy-webcam").spawn();
 }
 
 #[tauri::command]

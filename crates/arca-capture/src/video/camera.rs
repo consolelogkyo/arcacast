@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use windows::core::PWSTR;
+use windows::core::{HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
@@ -19,10 +19,108 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
 use super::d3d::D3D;
 use super::wgc::CapturedFrame;
 use crate::com::ComGuard;
+
+/// Problema conhecido ao usar a câmera, com um texto que a pessoa entende e um código estável para a
+/// interface (ela mostra o aviso e, na privacidade, um botão para abrir as configurações do Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraProblem {
+    /// O Windows bloqueia a câmera (Privacidade e segurança > Câmera).
+    Privacy,
+    /// Outro app está com a câmera, ou o Windows não conseguiu ligá-la agora.
+    Busy,
+}
+
+impl CameraProblem {
+    pub fn code(self) -> &'static str {
+        match self {
+            CameraProblem::Privacy => "camera_privacy",
+            CameraProblem::Busy => "camera_busy",
+        }
+    }
+
+    /// Procura o problema da câmera na cadeia de um erro.
+    pub fn find(e: &anyhow::Error) -> Option<Self> {
+        e.chain().find_map(|c| c.downcast_ref::<CameraProblem>().copied())
+    }
+}
+
+impl std::fmt::Display for CameraProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CameraProblem::Privacy => {
+                "O Windows está bloqueando a câmera. Libere em Configurações > Privacidade e segurança > Câmera \
+                 (\"Acesso à câmera\" e \"Permitir que aplicativos da área de trabalho acessem a câmera\")."
+            }
+            CameraProblem::Busy => {
+                "A câmera não ligou: outro app (Discord, Teams, navegador, app Câmera) pode estar usando ela. \
+                 Feche o outro app; a transmissão tenta de novo sozinha."
+            }
+        })
+    }
+}
+
+impl std::error::Error for CameraProblem {}
+
+/// `MF_E_HW_MFT_FAILED_START_STREAMING`: visto em uso real (log de 2026-12-02) com a câmera tomada por
+/// outro app ou bloqueada na privacidade do Windows.
+const MF_E_HW_MFT_FAILED_START_STREAMING: HRESULT = HRESULT(0xC00D3704u32 as i32);
+/// `MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED` / `_PREEMPTED`: outro app tomou a câmera.
+const MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED: HRESULT = HRESULT(0xC00D3EA2u32 as i32);
+const MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED: HRESULT = HRESULT(0xC00D3EA3u32 as i32);
+
+/// A privacidade do Windows nega a câmera (geral, para apps da área de trabalho ou por política da máquina).
+/// O Windows não devolve um código próprio para isso: o mesmo erro aparece com a câmera em uso por outro app.
+fn camera_denied_by_privacy() -> bool {
+    const BASE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
+    let keys: [(HKEY, String); 3] = [
+        (HKEY_CURRENT_USER, BASE.to_string()),
+        (HKEY_CURRENT_USER, format!(r"{BASE}\NonPackaged")),
+        (HKEY_LOCAL_MACHINE, BASE.to_string()),
+    ];
+    keys.iter().any(|(root, path)| registry_string(*root, path, "Value").is_some_and(|v| v.eq_ignore_ascii_case("Deny")))
+}
+
+fn registry_string(root: HKEY, path: &str, name: &str) -> Option<String> {
+    let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut buf = [0u16; 64];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(path.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    if r.is_err() {
+        return None;
+    }
+    let n = (len as usize / 2).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').to_string())
+}
+
+/// Traduz o erro do Windows ao abrir/ler a câmera para um aviso que a pessoa entende.
+fn camera_error(e: &windows::core::Error, context: &str) -> anyhow::Error {
+    let code = e.code();
+    if code == E_ACCESSDENIED || camera_denied_by_privacy() {
+        return CameraProblem::Privacy.into();
+    }
+    if [MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED]
+        .contains(&code)
+    {
+        return CameraProblem::Busy.into();
+    }
+    anyhow!("{context}: {e}")
+}
 
 /// Uma câmera de vídeo conectada.
 #[derive(Debug, Clone)]
@@ -188,16 +286,8 @@ unsafe fn open_reader(id: &str) -> Result<IMFSourceReader> {
         .into_iter()
         .find(|a| alloc_string(a, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK).as_deref() == Some(id))
         .ok_or_else(|| anyhow!("a câmera foi desconectada"))?;
-    let source: IMFMediaSource = device.ActivateObject().map_err(|e| {
-        if e.code() == E_ACCESSDENIED {
-            anyhow!(
-                "o Windows bloqueou o acesso à câmera. Libere em Configurações > Privacidade e segurança > Câmera > \
-                 \"Permitir que aplicativos da área de trabalho acessem a câmera\""
-            )
-        } else {
-            anyhow!("não foi possível abrir a câmera (ela está em uso por outro app?): {e}")
-        }
-    })?;
+    let source: IMFMediaSource =
+        device.ActivateObject().map_err(|e| camera_error(&e, "não foi possível abrir a câmera (ela está em uso por outro app?)"))?;
 
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 1)?;
@@ -240,7 +330,7 @@ fn read_loop(reader: &IMFSourceReader, tx: &SyncSender<Result<RawFrame>>, stop: 
         let mut sample: Option<IMFSample> = None;
         let r = unsafe { reader.ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), None, Some(&mut sample)) };
         if let Err(e) = r {
-            let _ = tx.send(Err(anyhow!("a câmera parou de responder: {e}")));
+            let _ = tx.send(Err(camera_error(&e, "a câmera parou de responder")));
             return;
         }
         if flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
@@ -297,4 +387,37 @@ unsafe fn copy_bgra(sample: &IMFSample, w: u32, h: u32) -> Result<Vec<u8>> {
         buffer.Unlock()?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_errors_become_known_problems() {
+        // Câmera tomada por outro app (código visto no log real): aviso de "em uso", a não ser que a
+        // privacidade desta máquina negue a câmera.
+        let busy = camera_error(&windows::core::Error::from(MF_E_HW_MFT_FAILED_START_STREAMING), "x");
+        let expected = if camera_denied_by_privacy() { CameraProblem::Privacy } else { CameraProblem::Busy };
+        assert_eq!(CameraProblem::find(&busy), Some(expected));
+        // Continua achável depois de ganhar contexto pelo caminho.
+        let wrapped = busy.context("vídeo");
+        assert_eq!(CameraProblem::find(&wrapped), Some(expected));
+        assert_eq!(CameraProblem::find(&camera_error(&windows::core::Error::from(E_ACCESSDENIED), "x")), Some(CameraProblem::Privacy));
+        // Erro desconhecido mantém o texto do Windows.
+        let other = camera_error(&windows::core::Error::from(HRESULT(0x80004005u32 as i32)), "a câmera parou de responder");
+        assert_eq!(CameraProblem::find(&other), None);
+        assert!(other.to_string().starts_with("a câmera parou de responder"));
+    }
+
+    #[test]
+    fn reads_camera_privacy_from_registry() {
+        // Lê um texto que existe em todo Windows (o número do build), sem depender da câmera nem da
+        // privacidade desta máquina: a chave `ConsentStore\webcam` pode não existir (Windows Server, CI).
+        let build = registry_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild");
+        assert!(build.as_deref().is_some_and(|b| b.parse::<u32>().is_ok()), "{build:?}");
+        assert_eq!(registry_string(HKEY_CURRENT_USER, r"Software\ArcaCastNaoExiste", "Value"), None);
+        // Sem a chave, ou com qualquer valor, só não pode travar.
+        let _ = camera_denied_by_privacy();
+    }
 }

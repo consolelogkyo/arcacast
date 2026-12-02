@@ -59,6 +59,8 @@ export interface HostStatus {
   encodeMs: number; keyframes: number; economyActive: boolean; economyKbps: number;
   mediumActive: boolean; mediumKbps: number;
   error: string | null; sourcePaused: boolean;
+  /** Erro com aviso próprio na interface. */
+  errorKind: 'camera_privacy' | 'camera_busy' | null;
   audio: { name: string; peak: number }[];
   members: RoomMember[]; directCount: number; uploadKbps: number;
   pending: JoinRequest[]; policy: Policy; maxDirect: number;
@@ -151,6 +153,7 @@ export const api = {
   logUi: (level: 'info' | 'warn' | 'error', message: string) => invoke<void>('log_ui', { level, message }),
   diagnostics: (ui?: string) => invoke<string>('diagnostics', { ui: ui ?? null }),
   openLogs: () => invoke<void>('open_logs'),
+  openCameraPrivacy: () => invoke<void>('open_camera_privacy'),
   checkUpdate: () => invoke<UpdateInfo | null>('check_update'),
   installUpdate: (cb: (e: UpdateEvent) => void) => {
     const ch = new Channel<UpdateEvent>();

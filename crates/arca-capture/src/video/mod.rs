@@ -11,7 +11,7 @@ pub use convert::Nv12Converter;
 pub use snapshot::{snapshot, snapshot_with, Downscaler};
 pub use d3d::{describe_adapters, D3D};
 pub use targets::{list_monitors, list_windows, CaptureTarget};
-pub use camera::{list_cameras, CameraCapture, CameraInfo};
+pub use camera::{list_cameras, CameraCapture, CameraInfo, CameraProblem};
 pub use wgc::{CapturedFrame, ScreenCapture};
 
 /// Fonte de quadros da transmissão: tela/janela (WGC) ou câmera (Media Foundation).

@@ -178,6 +178,10 @@ struct ViewerSlot {
     video_tx: mpsc::Sender<VideoPacket>,
     /// Descartando até o próximo keyframe (fila encheu ou acabou de trocar de camada).
     resync: AtomicBool,
+    /// O `resync` atual veio de perda (fila cheia ou pedido de keyframe do espectador). Só aí os quadros
+    /// pulados contam em `dropped`. Ao entrar ou trocar de camada também se pula até o keyframe, mas isso
+    /// não é rede ruim: contar fazia o ABR rebaixar quem acabou de entrar ou de subir de camada 2 s depois.
+    resync_loss: AtomicBool,
     stats: Mutex<ViewerStats>,
     dropped: AtomicU64,
     /// Quem está abaixo dele na árvore (informado por ele).
@@ -189,6 +193,11 @@ struct ViewerSlot {
     /// Última troca manual (`SetLayer`) feita pelo próprio espectador.
     manual_at: Mutex<Option<Instant>>,
 }
+
+/// Quadros sem keyframe de uma camada que ainda não começou (em `EARLY_MAX_AGE`) até o espectador
+/// concluir que o keyframe se perdeu e pedir outro.
+const STRAY_MAX: usize = 30;
+const EARLY_MAX_AGE: Duration = Duration::from_secs(1);
 
 /// Depois de o espectador escolher a qualidade na mão, o ABR respeita a escolha por este tempo.
 const MANUAL_LAYER_HOLD: Duration = Duration::from_secs(90);
@@ -490,6 +499,7 @@ impl MediaHost {
         for slot in viewers {
             if slot.layer.compare_exchange(LAYER_MEDIUM, LAYER_ORIGINAL, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 slot.auto_layer.store(false, Ordering::Release);
+                slot.resync_loss.store(false, Ordering::Release);
                 slot.resync.store(true, Ordering::Release);
                 slot.layer_notice.store(LAYER_ORIGINAL, Ordering::Release);
                 self.request_keyframe_immediate(LAYER_ORIGINAL);
@@ -557,6 +567,7 @@ impl MediaHost {
             return false;
         }
         slot.auto_layer.store(layer != LAYER_ORIGINAL, Ordering::Release);
+        slot.resync_loss.store(false, Ordering::Release);
         slot.resync.store(true, Ordering::Release);
         slot.layer_notice.store(layer, Ordering::Release);
         self.request_keyframe_immediate(layer);
@@ -577,7 +588,9 @@ impl MediaHost {
             }
             if v.resync.load(Ordering::Acquire) {
                 if !pkt.header.keyframe {
-                    v.dropped.fetch_add(1, Ordering::Relaxed);
+                    if v.resync_loss.load(Ordering::Acquire) {
+                        v.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
                     // Quem estava esperando keyframe precisa pedir um (ex.: hole punch concluiu depois de
                     // HOLEPUNCH_GRACE). Sem isso o espectador ficava preto até o próximo GOP (~3 s).
                     // O cooldown em `take_keyframe_request` impede tempestade.
@@ -585,9 +598,11 @@ impl MediaHost {
                     continue;
                 }
                 v.resync.store(false, Ordering::Release);
+                v.resync_loss.store(false, Ordering::Release);
             }
             if v.video_tx.try_send(pkt.clone()).is_err() {
                 v.dropped.fetch_add(1, Ordering::Relaxed);
+                v.resync_loss.store(true, Ordering::Release);
                 v.resync.store(true, Ordering::Release);
                 self.inner.keyframe_needed[layer_index(layer)].store(true, Ordering::Release);
             }
@@ -768,6 +783,7 @@ impl MediaHost {
             layer: AtomicU8::new(effective_layer),
             video_tx,
             resync: AtomicBool::new(true),
+            resync_loss: AtomicBool::new(false),
             stats: Mutex::new(ViewerStats { name: name.clone(), ..Default::default() }),
             dropped: AtomicU64::new(0),
             subtree: Mutex::new(Vec::new()),
@@ -818,6 +834,7 @@ impl MediaHost {
                             slot.layer_notice.store(notice, Ordering::Release);
                             *slot.manual_at.lock().unwrap() = Some(Instant::now());
                             if next != prev {
+                                slot.resync_loss.store(false, Ordering::Release);
                                 slot.resync.store(true, Ordering::Release);
                                 self.request_keyframe_immediate(next);
                                 last_info = None; // Força envio imediato do StreamInfo da nova camada
@@ -829,6 +846,7 @@ impl MediaHost {
                             }
                         }
                         Control::RequestKeyframe => {
+                            slot.resync_loss.store(true, Ordering::Release);
                             slot.resync.store(true, Ordering::Release);
                             let l = layer_index(slot.layer.load(Ordering::Relaxed));
                             self.inner.keyframe_needed[l].store(true, Ordering::Release);
@@ -1161,6 +1179,8 @@ impl MediaViewer {
                 let mut next_seq: Option<u64> = None;
                 let mut waiting_key = false;
                 let mut active_layer: Option<u8> = None;
+                // Quadros comuns de uma camada que ainda não começou (sem keyframe dela), guardados por pouco tempo.
+                let mut early: Vec<(Instant, VideoHeader, Bytes)> = Vec::new();
                 let mut hold: BTreeMap<u64, (Instant, VideoHeader, Bytes)> = BTreeMap::new();
                 let mut flush_tick = tokio::time::interval(Duration::from_millis(12));
 
@@ -1177,9 +1197,32 @@ impl MediaViewer {
                             };
                             // Mudou de camada (ex.: SetLayer ORIGINAL <-> 480p): reinicia sequência na hora!
                             if active_layer != Some(header.layer) {
+                                // A camada só começa num keyframe dela. Os quadros vão em streams paralelos, então
+                                // o quadro seguinte (pequeno) costuma chegar antes do keyframe (grande): antes isso
+                                // virava pedido de keyframe e o host pulava quadros até o próximo (~1 s de tela
+                                // preta ao entrar, e o ABR lia os pulos como rede ruim). Um quadro comum de outra
+                                // camada também pode ser resto da anterior ainda em trânsito, que fazia o
+                                // espectador voltar para ela. Agora esses quadros esperam o keyframe; se juntar
+                                // muitos em 1 s, o keyframe se perdeu: troca e pede outro.
+                                if !header.keyframe {
+                                    early.retain(|(t, ..)| t.elapsed() < EARLY_MAX_AGE);
+                                    if early.len() + 1 < STRAY_MAX {
+                                        early.push((Instant::now(), header, data));
+                                        continue;
+                                    }
+                                }
                                 active_layer = Some(header.layer);
                                 hold.clear();
                                 next_seq = None;
+                                if header.keyframe {
+                                    // Os que chegaram antes do keyframe entram na fila de reordenação.
+                                    for (t, h, d) in early.drain(..) {
+                                        if h.layer == header.layer && h.seq > header.seq {
+                                            hold.insert(h.seq, (t, h, d));
+                                        }
+                                    }
+                                }
+                                early.clear();
                                 waiting_key = !header.keyframe;
                                 if waiting_key {
                                     let _ = control.send(Control::RequestKeyframe);
@@ -1394,6 +1437,13 @@ mod tests {
         assert!(notice, "espectador não recebeu LayerChanged");
         assert!(eco_info, "espectador não recebeu StreamInfo da 480p");
         assert!(host.has_keyframe_needed(LAYER_ECONOMY), "troca de camada deve pedir keyframe");
+        // Quadros pulados até o keyframe da camada nova não são perda de rede: contá-los fazia o ABR
+        // rebaixar de novo quem acabou de trocar de camada.
+        let before = host.viewer_stats()[0].dropped_frames;
+        for seq in 1..10 {
+            host.send_video(&frame(seq, LAYER_ECONOMY));
+        }
+        assert_eq!(host.viewer_stats()[0].dropped_frames, before, "espera do keyframe contada como perda");
 
         // Escolha manual do espectador desfaz o modo automático.
         viewer.set_layer(LAYER_ORIGINAL).unwrap();

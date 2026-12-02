@@ -9,6 +9,17 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.1.1',
+    date: '02/12/2026',
+    items: [
+      'A transmissão não cai mais quando a janela compartilhada muda de tamanho (por exemplo, um vídeo do navegador entrando e saindo da tela cheia).',
+      'Ao entrar numa transmissão, a imagem aparece na hora, sem aquele segundo de tela preta.',
+      'Quem tem internet boa não é mais rebaixado para 720p ou 480p logo depois de entrar ou trocar de qualidade.',
+      'Se a webcam não ligar, o ArcaCast explica o motivo: bloqueada na privacidade do Windows (com um botão que abre a configuração certa) ou em uso por outro app.',
+      'Funciona junto com quem ainda está na 1.1.0.',
+    ],
+  },
+  {
     version: '1.1.0',
     date: '02/12/2026',
     items: [

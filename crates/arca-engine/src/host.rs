@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use arca_capture::audio::{AudioMixer, LoopbackMode, ProcessLoopback, SourceBuffer};
-use arca_capture::video::{output_size, CaptureTarget, Nv12Converter, VideoSource, D3D};
+use arca_capture::video::{output_size, CameraProblem, CaptureTarget, Nv12Converter, VideoSource, D3D};
 use arca_codec::audio::AudioEncoder;
 use arca_codec::{EncoderConfig, FramePacer, HwEncoder, VideoCodec};
 use arca_net::media::{now_us, MediaHost, VideoPacket, ViewerStats};
@@ -141,6 +141,8 @@ pub struct HostStats {
     pub medium_kbps: u32,
     pub audio_peaks: Vec<(String, f32)>,
     pub error: Option<String>,
+    /// Código estável do erro quando a interface tem um aviso próprio (ex.: `camera_privacy`).
+    pub error_kind: Option<&'static str>,
     pub source_paused: bool,
     pub encoder_mode: EncoderMode,
     /// Placa + driver em uso (para o app lembrar o modo de encoder que funcionou).
@@ -361,10 +363,14 @@ impl Drop for HostSession {
     }
 }
 
+/// Tempo rodando sem erro para a próxima queda voltar a esperar só 2 s antes de tentar de novo.
+const HEALTHY_RUN: Duration = Duration::from_secs(30);
+
 fn video_thread(shared: Arc<Shared>, mut settings: VideoSettings, rx: Receiver<VideoCmd>, ready: mpsc::SyncSender<Result<()>>) {
     let mut ready = Some(ready);
     let mut failures = 0u32;
     while !shared.stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
         match run_pipeline(&shared, &settings, &rx, &mut ready) {
             Ok(Some(next)) => {
                 settings = next;
@@ -377,10 +383,20 @@ fn video_thread(shared: Arc<Shared>, mut settings: VideoSettings, rx: Receiver<V
                     let _ = r.send(Err(e));
                     return;
                 }
-                shared.stats.lock().unwrap().error = Some(format!("{e:#}"));
+                {
+                    let mut st = shared.stats.lock().unwrap();
+                    st.error = Some(format!("{e:#}"));
+                    st.error_kind = CameraProblem::find(&e).map(CameraProblem::code);
+                }
                 // Antes ficava parado até alguém mudar a fonte. Agora tenta de novo sozinho (com espera
                 // crescente): cobre o driver de vídeo reiniciando, a GPU sendo trocada e a janela que
                 // voltou a gerar imagem. Mudar a fonte continua funcionando na hora.
+                // Só conta como falha seguida se a transmissão caiu logo depois de voltar. Antes a contagem
+                // nunca zerava: depois de 4 quedas espaçadas (horas de live), cada uma deixava a tela
+                // parada 10 s em vez de 2 s.
+                if started.elapsed() >= HEALTHY_RUN {
+                    failures = 0;
+                }
                 failures += 1;
                 let wait = Duration::from_secs((1u64 << failures.min(4)).min(10));
                 let retry_at = Instant::now() + wait;
@@ -490,7 +506,7 @@ impl Layer {
 
     fn offer(&mut self, tex: &ID3D11Texture2D, w: u32, h: u32, now: Instant, pts: i64, force: bool) -> Result<()> {
         if force || self.pacer.accept(now) {
-            let nv12 = self.conv.convert(tex, w, h)?;
+            let nv12 = self.conv.convert(tex, w, h).with_context(|| format!("conversão {w}x{h}"))?;
             self.last_nv12 = Some(nv12.clone());
             if self.pending.is_none() {
                 self.pending_since = Some(now);
@@ -660,6 +676,26 @@ struct AbrViewer {
     clean_while_down: u32,
     /// Quantas vezes já saiu da original nesta sessão (dobra o tempo até tentar subir de novo).
     demotions: u32,
+    /// Camada vista na última rodada (para notar entrada e trocas, inclusive as manuais).
+    last_layer: Option<u8>,
+    /// Segundos que ainda faltam de carência depois de entrar ou trocar de camada.
+    settling: u32,
+}
+
+impl AbrViewer {
+    /// Aplica a carência de `SETTLE_SECS` depois de entrar ou trocar de camada (chamado 1× por segundo).
+    fn settle(&mut self, layer: u8, congested: bool) -> bool {
+        if self.last_layer != Some(layer) {
+            self.last_layer = Some(layer);
+            self.settling = SETTLE_SECS;
+            self.congested_streak = 0;
+        }
+        if self.settling > 0 {
+            self.settling -= 1;
+            return false;
+        }
+        congested
+    }
 }
 
 /// ABR (controle adaptativo) com dois níveis:
@@ -682,6 +718,10 @@ struct AbrController {
 /// Segundos seguidos de congestionamento antes de rebaixar um espectador individual.
 const DEMOTE_AFTER_SECS: u32 = 2;
 const PROMOTE_BASE_SECS: u32 = 30;
+/// Carência depois de entrar ou trocar de camada: a espera pelo keyframe, o keyframe grande e a fila
+/// do espectador recomeçando parecem rede ruim por 1–2 s. Sem ela, quem entrava ou subia de camada era
+/// rebaixado 2 s depois (e na 720p descia de novo para a 480p), em cascata, mesmo com rede boa.
+const SETTLE_SECS: u32 = 3;
 
 impl AbrController {
     fn new(initial_kbps: u32) -> Self {
@@ -721,7 +761,9 @@ impl AbrController {
         for v in stats.iter().filter(|v| v.direct && !v.relay_blocked) {
             let Some(id) = v.id else { continue };
             let st = self.viewers.entry(id).or_default();
-            let is_congested = Self::signals_congestion(st, v);
+            // Mede sempre (mantém a contagem de descartes e o RTT mínimo em dia), mas ignora durante a carência.
+            let raw = Self::signals_congestion(st, v);
+            let is_congested = st.settle(v.layer, raw);
             if v.layer == LAYER_ORIGINAL {
                 active += 1;
                 st.clean_while_down = 0;
@@ -949,6 +991,7 @@ fn run_pipeline(
         st.target_kbps = initial_kbps;
         st.effective_kbps = initial_kbps;
         st.error = None;
+        st.error_kind = None;
     }
     if let Some(r) = ready.take() {
         let _ = r.send(Ok(()));
@@ -1097,6 +1140,7 @@ fn run_pipeline(
             st.medium_kbps = medium.take_kbps(el);
             st.source_paused = last_frame.elapsed() > Duration::from_secs(2);
             st.error = if !s.target.is_alive() { Some("a janela compartilhada foi fechada".into()) } else { None };
+            st.error_kind = None;
             window = Instant::now();
             (w_frames, w_bytes, w_src, w_ms) = (0, 0, 0, 0.0);
         }
@@ -1154,6 +1198,22 @@ mod tests {
         assert_eq!(medium_kbps(12000), 4500); // teto
         assert_eq!(medium_kbps(3000), 2000); // piso
         assert_eq!(medium_kbps(2000), 1500); // ABR derrubou a original: nunca acima de 3/4 dela
+    }
+
+    #[test]
+    fn abr_ignores_congestion_right_after_joining_or_switching() {
+        let mut st = AbrViewer::default();
+        // Entrou: os primeiros segundos (espera do keyframe) não contam.
+        for _ in 0..SETTLE_SECS {
+            assert!(!st.settle(LAYER_ORIGINAL, true));
+        }
+        assert!(st.settle(LAYER_ORIGINAL, true));
+        assert!(!st.settle(LAYER_ORIGINAL, false));
+        // Trocou de camada (ABR ou manual): nova carência.
+        for _ in 0..SETTLE_SECS {
+            assert!(!st.settle(LAYER_MEDIUM, true));
+        }
+        assert!(st.settle(LAYER_MEDIUM, true));
     }
 
     #[test]
