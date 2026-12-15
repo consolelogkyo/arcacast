@@ -149,6 +149,14 @@ export const sfx = {
     ]);
   },
 
+  /** Mensagem de um contato. */
+  message: () => {
+    playNotes([
+      { freq: 880, dur: 0.07, gain: 0.11, type: 'sine' },
+      { freq: 1174.7, delay: 0.06, dur: 0.12, gain: 0.11, type: 'sine' },
+    ]);
+  },
+
   /** Erro ou ação bloqueada. */
   error: () => {
     playNotes([

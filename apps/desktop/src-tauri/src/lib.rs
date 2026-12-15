@@ -5,6 +5,7 @@ mod commands;
 mod logging;
 mod overlay;
 mod single_instance;
+mod social;
 mod state;
 mod store;
 mod tray;
@@ -103,6 +104,14 @@ pub fn run() {
             commands::install_update,
             commands::get_auto_update,
             commands::set_auto_update,
+            social::get_prefs,
+            social::set_availability,
+            social::set_auto_away,
+            social::set_overlay,
+            social::list_chats,
+            social::send_chat,
+            social::read_chat,
+            social::clear_chat,
             commands::respond_friend_request,
             commands::show_main,
             commands::get_close_action,

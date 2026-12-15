@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use arca_capture::audio::{AudioMixer, LoopbackMode, ProcessLoopback, SourceBuffer};
+use arca_capture::audio::{AudioMixer, LoopbackMode, ProcessLoopback, SharedSources, SourceBuffer};
 use arca_capture::video::{output_size, CameraProblem, CaptureTarget, Nv12Converter, VideoSource, D3D};
 use arca_codec::audio::AudioEncoder;
 use arca_codec::{EncoderConfig, FramePacer, HwEncoder, VideoCodec};
@@ -25,6 +25,10 @@ use crate::to_proto;
 
 const ECONOMY_HEIGHT: u32 = 480;
 const ECONOMY_KBPS: u32 = 1200;
+/// Piso da 480p numa conexão muito fraca: imagem simples, mas em movimento.
+const ECONOMY_MIN_KBPS: u32 = 350;
+/// Abaixo disso a 720p fica pior que a 480p.
+const MEDIUM_MIN_KBPS: u32 = 1500;
 /// Camada intermediária: primeiro degrau do ABR quando a original pesa para um espectador.
 const MEDIUM_HEIGHT: u32 = 720;
 
@@ -171,9 +175,23 @@ struct Shared {
     preview_sink: Mutex<Option<Arc<dyn HostPreviewSink>>>,
     /// Último keyframe IDR codificado da camada principal (permite prévia instantânea <20 ms!).
     last_idr: Mutex<Option<(VideoHeader, Vec<u8>)>>,
+    /// Sinal de vida da thread de vídeo: quando e em que etapa ela estava.
+    beat: Mutex<(Instant, &'static str)>,
+    /// Muda quando a thread de vídeo é substituída; a antiga sai ao perceber.
+    generation: AtomicU32,
+    video_tx: Mutex<Sender<VideoCmd>>,
 }
 
 impl Shared {
+    fn beat(&self, stage: &'static str) {
+        *self.beat.lock().unwrap() = (Instant::now(), stage);
+    }
+
+    /// A thread de vídeo da geração `gen` deve parar?
+    fn retired(&self, gen: u32) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.generation.load(Ordering::Acquire) != gen
+    }
+
     fn publish_info(&self) {
         let p = self.info.lock().unwrap();
         for layer in [LAYER_ORIGINAL, LAYER_ECONOMY, LAYER_MEDIUM] {
@@ -187,51 +205,81 @@ impl Shared {
     }
 }
 
+struct AudioInput {
+    sel: AudioSelection,
+    buf: Arc<SourceBuffer>,
+    _capture: ProcessLoopback,
+}
+
+/// Captura e mistura o áudio dos apps escolhidos. As fontes entram e saem com a transmissão no ar, sem
+/// interromper as que continuam nem o vídeo.
 struct AudioRig {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    sources: Vec<Arc<SourceBuffer>>,
-    _captures: Vec<ProcessLoopback>,
+    host: MediaHost,
+    inputs: Vec<AudioInput>,
+    mixed: SharedSources,
+    worker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
 impl AudioRig {
     fn start(sel: &[AudioSelection], host: MediaHost) -> Result<Self> {
-        let mut sources = Vec::new();
-        let mut captures = Vec::new();
+        let mut rig = Self { host, inputs: Vec::new(), mixed: Arc::default(), worker: None };
+        rig.update(sel)?;
+        Ok(rig)
+    }
+
+    /// Deixa tocando exatamente `sel`. Se um app novo não abrir, nada muda e o erro é devolvido.
+    fn update(&mut self, sel: &[AudioSelection]) -> Result<()> {
+        let same = |a: &AudioSelection, b: &AudioSelection| a.pid == b.pid && a.mode == b.mode;
+        let mut added = Vec::new();
         for s in sel {
-            let buf = SourceBuffer::new(s.name.clone());
-            buf.set_gain(s.gain);
-            captures.push(ProcessLoopback::start(s.pid, s.mode, buf.clone()).with_context(|| format!("áudio de {}", s.name))?);
-            sources.push(buf);
+            if !self.inputs.iter().any(|i| same(&i.sel, s)) {
+                let buf = SourceBuffer::new(s.name.clone());
+                let capture = ProcessLoopback::start(s.pid, s.mode, buf.clone()).with_context(|| format!("áudio de {}", s.name))?;
+                added.push(AudioInput { sel: s.clone(), buf, _capture: capture });
+            }
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = if sources.is_empty() {
-            None
-        } else {
-            let (stop2, srcs) = (stop.clone(), sources.clone());
-            Some(std::thread::Builder::new().name("arca-audio-enc".into()).spawn(move || {
-                if let Err(e) = audio_loop(srcs, &host, &stop2) {
+        self.inputs.retain(|i| sel.iter().any(|s| same(&i.sel, s)));
+        self.inputs.extend(added);
+        for i in &mut self.inputs {
+            if let Some(s) = sel.iter().find(|s| same(s, &i.sel)) {
+                i.buf.set_gain(s.gain);
+                i.sel = s.clone();
+            }
+        }
+        *self.mixed.lock().unwrap() = self.inputs.iter().map(|i| i.buf.clone()).collect();
+
+        if self.inputs.is_empty() {
+            self.stop_worker();
+        } else if self.worker.as_ref().is_none_or(|(_, t)| t.is_finished()) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (stop2, mixed, host) = (stop.clone(), self.mixed.clone(), self.host.clone());
+            let t = std::thread::Builder::new().name("arca-audio-enc".into()).spawn(move || {
+                if let Err(e) = audio_loop(mixed, &host, &stop2) {
                     tracing::error!("áudio encerrado: {e:#}");
                 }
-            })?)
-        };
-        Ok(Self { stop, thread, sources, _captures: captures })
+            })?;
+            self.worker = Some((stop, t));
+        }
+        Ok(())
     }
-}
 
-impl Drop for AudioRig {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
+    fn stop_worker(&mut self) {
+        if let Some((stop, t)) = self.worker.take() {
+            stop.store(true, Ordering::Relaxed);
             let _ = t.join();
         }
     }
 }
 
+impl Drop for AudioRig {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
 pub struct HostSession {
     shared: Arc<Shared>,
-    video_thread: Option<JoinHandle<()>>,
-    video_tx: Sender<VideoCmd>,
+    watchdog: Option<JoinHandle<()>>,
     audio: Mutex<AudioRig>,
     pub host: MediaHost,
 }
@@ -258,23 +306,26 @@ impl HostSession {
             preview_enabled: AtomicBool::new(true),
             preview_sink: Mutex::new(None),
             last_idr: Mutex::new(None),
+            beat: Mutex::new((Instant::now(), "início")),
+            generation: AtomicU32::new(0),
+            video_tx: Mutex::new(mpsc::channel().0),
         });
         let audio = AudioRig::start(&cfg.audio, host.clone())?;
 
-        let (video_tx, video_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let video = spawn_video(&shared, cfg.video.clone(), Some(ready_tx))?;
+        if let Err(e) = ready_rx.recv_timeout(Duration::from_secs(10)).context("timeout iniciando vídeo").and_then(|r| r) {
+            shared.stop.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
         let sh = shared.clone();
-        let settings = cfg.video.clone();
-        let video_thread = std::thread::Builder::new().name("arca-video".into()).spawn(move || {
-            video_thread(sh, settings, video_rx, ready_tx);
-        })?;
-        ready_rx.recv_timeout(Duration::from_secs(10)).context("timeout iniciando vídeo")??;
-        Ok(Self { shared, video_thread: Some(video_thread), video_tx, audio: Mutex::new(audio), host })
+        let watchdog = std::thread::Builder::new().name("arca-video-watch".into()).spawn(move || watch_video(&sh, video))?;
+        Ok(Self { shared, watchdog: Some(watchdog), audio: Mutex::new(audio), host })
     }
 
     pub fn stats(&self) -> HostStats {
         let mut s = self.shared.stats.lock().unwrap().clone();
-        s.audio_peaks = self.audio.lock().unwrap().sources.iter().map(|b| (b.label.clone(), b.peak())).collect();
+        s.audio_peaks = self.audio.lock().unwrap().inputs.iter().map(|i| (i.sel.name.clone(), i.buf.peak())).collect();
         s
     }
 
@@ -320,8 +371,9 @@ impl HostSession {
     }
 
     pub fn set_gain(&self, source: &str, gain: f32) {
-        if let Some(s) = self.audio.lock().unwrap().sources.iter().find(|s| s.label == source) {
-            s.set_gain(gain);
+        if let Some(i) = self.audio.lock().unwrap().inputs.iter_mut().find(|i| i.sel.name == source) {
+            i.buf.set_gain(gain);
+            i.sel.gain = gain;
         }
     }
 
@@ -329,7 +381,7 @@ impl HostSession {
         self.shared.bitrate_kbps.store(v.bitrate_kbps, Ordering::Relaxed);
         *self.shared.last_video.lock().unwrap() = v.clone();
         self.shared.info.lock().unwrap().title = title;
-        let _ = self.video_tx.send(VideoCmd::Reconfigure(v));
+        let _ = self.shared.video_tx.lock().unwrap().send(VideoCmd::Reconfigure(v));
     }
 
     pub fn fallback_to_h264(&self) -> bool {
@@ -339,24 +391,35 @@ impl HostSession {
         }
         v.codec = VideoCodec::H264;
         *self.shared.last_video.lock().unwrap() = v.clone();
-        let _ = self.video_tx.send(VideoCmd::Reconfigure(v));
+        let _ = self.shared.video_tx.lock().unwrap().send(VideoCmd::Reconfigure(v));
         true
     }
 
     pub fn set_audio(&self, sel: Vec<AudioSelection>) -> Result<()> {
-        let mut rig = self.audio.lock().unwrap();
-        *rig = AudioRig::start(&[], self.host.clone())?;
-        *rig = AudioRig::start(&sel, self.host.clone())?;
-        self.shared.info.lock().unwrap().audio = audio_info(&sel);
-        self.shared.publish_info();
+        self.audio.lock().unwrap().update(&sel)?;
+        let info = audio_info(&sel);
+        let changed = {
+            let mut parts = self.shared.info.lock().unwrap();
+            let changed = parts.audio != info;
+            parts.audio = info;
+            changed
+        };
+        if changed {
+            self.shared.publish_info();
+        }
         Ok(())
+    }
+
+    /// Configuração de vídeo pedida por último (para saber o que mudou de fato).
+    pub fn video_settings(&self) -> VideoSettings {
+        self.shared.last_video.lock().unwrap().clone()
     }
 }
 
 impl Drop for HostSession {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.video_thread.take() {
+        if let Some(t) = self.watchdog.take() {
             let _ = t.join();
         }
         self.host.end("transmissão encerrada");
@@ -366,12 +429,60 @@ impl Drop for HostSession {
 /// Tempo rodando sem erro para a próxima queda voltar a esperar só 2 s antes de tentar de novo.
 const HEALTHY_RUN: Duration = Duration::from_secs(30);
 
-fn video_thread(shared: Arc<Shared>, mut settings: VideoSettings, rx: Receiver<VideoCmd>, ready: mpsc::SyncSender<Result<()>>) {
-    let mut ready = Some(ready);
-    let mut failures = 0u32;
+/// Sem sinal de vida da thread de vídeo por este tempo: alguma chamada do driver não voltou.
+const VIDEO_HANG: Duration = Duration::from_secs(5);
+
+fn spawn_video(shared: &Arc<Shared>, settings: VideoSettings, ready: Option<mpsc::SyncSender<Result<()>>>) -> std::io::Result<JoinHandle<()>> {
+    let (tx, rx) = mpsc::channel();
+    *shared.video_tx.lock().unwrap() = tx;
+    shared.beat("início");
+    let gen = shared.generation.load(Ordering::Acquire);
+    let sh = shared.clone();
+    std::thread::Builder::new().name("arca-video".into()).spawn(move || video_thread(sh, gen, settings, rx, ready))
+}
+
+/// Vigia a thread de vídeo. O `Layer::stalled` cobre o encoder que para de responder, mas não uma chamada
+/// do driver que nunca volta: aí a thread inteira ficava presa, a sala via a última imagem parada e nem
+/// "Parar minha tela" funcionava. Aqui a thread presa é abandonada e outra recomeça do zero.
+fn watch_video(shared: &Arc<Shared>, mut video: JoinHandle<()>) {
+    let mut hangs = 0u32;
     while !shared.stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(250));
+        let (at, stage) = *shared.beat.lock().unwrap();
+        if at.elapsed() < VIDEO_HANG || video.is_finished() {
+            continue;
+        }
+        hangs += 1;
+        tracing::error!("a thread de vídeo parou de responder em \"{stage}\"; recomeçando (vez {hangs})");
+        let mut settings = shared.last_video.lock().unwrap().clone();
+        if hangs >= 2 {
+            // Voltou a acontecer nesta transmissão: usa o encoder mais conservador.
+            let st = shared.stats.lock().unwrap();
+            let mode = st.encoder_mode.next();
+            settings.learned_modes.retain(|(k, _)| *k != st.adapter_key);
+            settings.learned_modes.push((st.adapter_key.clone(), mode));
+        }
+        shared.generation.fetch_add(1, Ordering::AcqRel);
+        match spawn_video(shared, settings, None) {
+            Ok(t) => video = t,
+            Err(e) => tracing::error!("não foi possível recomeçar o vídeo: {e}"),
+        }
+    }
+    // Uma thread presa no driver não pode impedir a transmissão de encerrar.
+    let t0 = Instant::now();
+    while !video.is_finished() && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if video.is_finished() {
+        let _ = video.join();
+    }
+}
+
+fn video_thread(shared: Arc<Shared>, gen: u32, mut settings: VideoSettings, rx: Receiver<VideoCmd>, mut ready: Option<mpsc::SyncSender<Result<()>>>) {
+    let mut failures = 0u32;
+    while !shared.retired(gen) {
         let started = Instant::now();
-        match run_pipeline(&shared, &settings, &rx, &mut ready) {
+        match run_pipeline(&shared, gen, &settings, &rx, &mut ready) {
             Ok(Some(next)) => {
                 settings = next;
                 failures = 0;
@@ -401,7 +512,8 @@ fn video_thread(shared: Arc<Shared>, mut settings: VideoSettings, rx: Receiver<V
                 let wait = Duration::from_secs((1u64 << failures.min(4)).min(10));
                 let retry_at = Instant::now() + wait;
                 loop {
-                    if shared.stop.load(Ordering::Relaxed) {
+                    shared.beat("esperando para tentar de novo");
+                    if shared.retired(gen) {
                         return;
                     }
                     if Instant::now() >= retry_at {
@@ -680,15 +792,27 @@ struct AbrViewer {
     last_layer: Option<u8>,
     /// Segundos que ainda faltam de carência depois de entrar ou trocar de camada.
     settling: u32,
+    /// O que a conexão dele entregou na última vez que encheu (kbps). Cheia, é a banda real.
+    capacity: Option<u32>,
+    /// Última intervenção de emergência (`AbrController::relieve`).
+    relieved_at: Option<Instant>,
 }
 
 impl AbrViewer {
+    /// A banda medida sustenta `kbps` com folga? Sem medida ainda, presume que sim.
+    fn fits(&self, kbps: u32) -> bool {
+        self.capacity.is_none_or(|c| c * 85 / 100 >= kbps)
+    }
+
     /// Aplica a carência de `SETTLE_SECS` depois de entrar ou trocar de camada (chamado 1× por segundo).
     fn settle(&mut self, layer: u8, congested: bool) -> bool {
         if self.last_layer != Some(layer) {
             self.last_layer = Some(layer);
             self.settling = SETTLE_SECS;
             self.congested_streak = 0;
+        }
+        if self.relieved_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return false;
         }
         if self.settling > 0 {
             self.settling -= 1;
@@ -698,20 +822,55 @@ impl AbrViewer {
     }
 }
 
+/// Bitrate próprio de uma camada extra, ajustado ao mais fraco que está nela.
+struct ExtraRate {
+    kbps: u32,
+    min: u32,
+    max: u32,
+    clean: u32,
+}
+
+impl ExtraRate {
+    fn new(min: u32, max: u32) -> Self {
+        Self { kbps: max, min, max, clean: 0 }
+    }
+
+    fn lower_to(&mut self, capacity: u32) {
+        self.kbps = self.kbps.min(capacity * 80 / 100).max(self.min);
+        self.clean = 0;
+    }
+
+    /// 1× por segundo sem ninguém congestionado nela.
+    fn recover(&mut self) {
+        self.clean += 1;
+        if self.clean >= 8 {
+            self.kbps = (self.kbps + self.max / 20).min(self.max);
+        }
+    }
+}
+
 /// ABR (controle adaptativo) com dois níveis:
 /// 1. **Um espectador fraco no meio de vários bons** → só ele desce um degrau (`MediaHost::auto_set_layer`):
 ///    original → 720p → 480p. A 720p só existe quando a original é maior que 720p; sem ela, desce direto
 ///    para a 480p. O vídeo é codificado uma vez por camada; baixar o bitrate de todos por causa de um
 ///    Wi-Fi ruim piorava a imagem da sala inteira.
 /// 2. **A maioria (ou o único espectador) congestionada** → o gargalo provavelmente é o upload de quem
-///    transmite: reduz o bitrate da camada original (AIMD: -18 % por segundo, sobe devagar).
+///    transmite: reduz o bitrate da camada original (-18 % por segundo, ou direto para o que a conexão
+///    entregou; sobe devagar). Quem não aguenta nem o piso dela desce de camada, mesmo sendo o único:
+///    antes ele ficava preso na original, travando.
+/// 3. **480p congestionada** → o bitrate dela também desce, até `ECONOMY_MIN_KBPS`.
+///
+/// Congestionamento = fila parada no envio (`ViewerStats::lag_ms`), não ping alto: uma conexão distante
+/// com banda sobrando fica na original, só com mais atraso de reprodução.
 /// Quem foi rebaixado sobe um degrau por vez (480p → 720p → original) a cada período limpo de 30 s
 /// (60 s, 120 s, 240 s nas próximas vezes que sair da original). Se o espectador escolher a qualidade
-/// manualmente, o ABR respeita por 90 s (e não mexe mais em quem escolheu 720p ou 480p na mão).
-struct AbrController {
+/// manualmente, o ABR respeita por 30 s (e não mexe mais em quem escolheu 720p ou 480p na mão).
+pub(crate) struct AbrController {
     last_target: u32,
     effective: u32,
     clean_secs: u32,
+    medium: ExtraRate,
+    economy: ExtraRate,
     viewers: HashMap<EndpointId, AbrViewer>,
 }
 
@@ -724,29 +883,96 @@ const PROMOTE_BASE_SECS: u32 = 30;
 const SETTLE_SECS: u32 = 3;
 
 impl AbrController {
-    fn new(initial_kbps: u32) -> Self {
-        Self { last_target: initial_kbps, effective: initial_kbps, clean_secs: 0, viewers: HashMap::new() }
+    pub(crate) fn new(initial_kbps: u32) -> Self {
+        Self { last_target: initial_kbps, effective: initial_kbps, clean_secs: 0, medium: ExtraRate::new(MEDIUM_MIN_KBPS, 4500), economy: ExtraRate::new(ECONOMY_MIN_KBPS, ECONOMY_KBPS), viewers: HashMap::new() }
     }
 
     fn signals_congestion(st: &mut AbrViewer, v: &ViewerStats) -> bool {
         let delta_drops = v.dropped_frames.saturating_sub(st.prev_drops);
         st.prev_drops = v.dropped_frames;
-        let mut congested = delta_drops >= 3 || v.late_frames > 6;
-        if v.rtt_ms > 0.5 {
-            let base = st.base_rtt.get_or_insert(v.rtt_ms);
-            if v.rtt_ms < *base {
-                *base = v.rtt_ms;
-            } else if v.rtt_ms > *base * 2.1 + 45.0 {
-                congested = true;
-            }
+        let base = st.base_rtt.get_or_insert(v.rtt_ms.max(1.0));
+        *base = base.min(v.rtt_ms.max(1.0));
+        // Um pacote perdido leva 1 RTT a mais para ser confirmado: isso é normal com ping alto, não é fila.
+        let queue = v.lag_ms as f64 > 120.0 + 1.25 * *base;
+        if queue || delta_drops >= 3 {
+            st.capacity = Some(v.delivered_kbps.max(200));
         }
-        congested
+        queue || delta_drops >= 3 || v.late_frames > 15 || v.rtt_ms > *base * 3.0 + 150.0
     }
 
-    fn update(&mut self, target_kbps: u32, host: &MediaHost) -> u32 {
+    /// Bitrate atual da 480p.
+    pub(crate) fn economy_kbps(&self) -> u32 {
+        self.economy.kbps
+    }
+
+    /// Bitrate atual da 720p: segue a original, sem passar do que aguenta quem está nela.
+    pub(crate) fn medium_kbps(&self) -> u32 {
+        medium_kbps(self.effective).min(self.medium.kbps)
+    }
+
+    fn floor(target_kbps: u32) -> u32 {
+        (target_kbps * 35 / 100).max(1200).min(target_kbps)
+    }
+
+    /// Alguém travou agora (`MediaHost::any_stuck`): mede o que a conexão dele entrega, ajusta a qualidade
+    /// para caber nisso e joga fora a fila. Esperar a rodada de 1 s custava de 3 a 5 s de tela parada a
+    /// quem entrava com internet fraca ou cuja banda caía de repente.
+    pub(crate) fn relieve(&mut self, target_kbps: u32, host: &MediaHost) -> u32 {
         let stats = host.viewer_stats();
-        // Primeiro degrau abaixo da original.
-        let first_step = if host.medium_available() { LAYER_MEDIUM } else { LAYER_ECONOMY };
+        let medium_available = host.medium_available();
+        let floor = Self::floor(target_kbps);
+        let on_original = |v: &&ViewerStats| v.direct && v.layer == LAYER_ORIGINAL;
+        let active = stats.iter().filter(on_original).count();
+        let stuck = stats.iter().filter(on_original).filter(|v| v.stuck).count();
+        let minority = active >= 2 && stuck * 2 <= active;
+        for v in stats.iter().filter(|v| v.stuck) {
+            let Some(id) = v.id else { continue };
+            let st = self.viewers.entry(id).or_default();
+            if st.relieved_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1300)) {
+                continue;
+            }
+            st.relieved_at = Some(Instant::now());
+            let cap = v.delivered_kbps.max(200);
+            st.capacity = Some(cap);
+            let demotable = v.free_relay_slots >= v.relay_slots && !v.manual_hold;
+            let to_medium = medium_available && cap * 80 / 100 >= MEDIUM_MIN_KBPS;
+            let moved = match v.layer {
+                LAYER_ORIGINAL if demotable && (minority || cap * 85 / 100 < floor) => {
+                    st.demotions += 1;
+                    if to_medium { self.medium.lower_to(cap) } else { self.economy.lower_to(cap) }
+                    host.auto_set_layer(id, if to_medium { LAYER_MEDIUM } else { LAYER_ECONOMY })
+                }
+                LAYER_ORIGINAL => {
+                    self.effective = self.effective.min(cap * 85 / 100).max(floor);
+                    self.clean_secs = 0;
+                    false
+                }
+                LAYER_MEDIUM if v.auto_layer && !to_medium => {
+                    self.economy.lower_to(cap);
+                    host.auto_set_layer(id, LAYER_ECONOMY)
+                }
+                LAYER_MEDIUM => {
+                    self.medium.lower_to(cap);
+                    false
+                }
+                _ => {
+                    self.economy.lower_to(cap);
+                    false
+                }
+            };
+            if !moved {
+                host.flush_viewer(id);
+            }
+            st.congested_streak = 0;
+            st.clean_while_down = 0;
+            tracing::info!("ABR: espectador {} travou com ~{cap} kbps; qualidade ajustada na hora", id.fmt_short());
+        }
+        self.effective
+    }
+
+    pub(crate) fn update(&mut self, target_kbps: u32, host: &MediaHost) -> u32 {
+        let stats = host.viewer_stats();
+        let medium_available = host.medium_available();
         self.viewers.retain(|id, _| stats.iter().any(|v| v.id == Some(*id)));
         if target_kbps != self.last_target {
             // O host mudou a qualidade na mão: recomeça do alvo novo.
@@ -756,6 +982,8 @@ impl AbrController {
         }
 
         // Espectadores na original com caminho direto (os que o encoder original realmente alimenta).
+        let (mut medium_cap, mut economy_cap): (Option<u32>, Option<u32>) = (None, None);
+        let mut promoted_alone: Option<u32> = None;
         let mut active = 0usize;
         let mut congested: Vec<(EndpointId, bool)> = Vec::new(); // (id, pode ser rebaixado sozinho)
         for v in stats.iter().filter(|v| v.direct && !v.relay_blocked) {
@@ -774,7 +1002,14 @@ impl AbrController {
                 } else {
                     st.congested_streak = 0;
                 }
-            } else if v.auto_layer {
+                continue;
+            }
+            if is_congested {
+                let worst = if v.layer == LAYER_ECONOMY { &mut economy_cap } else { &mut medium_cap };
+                let cap = st.capacity.unwrap_or(u32::MAX / 100);
+                *worst = Some(worst.map_or(cap, |c| c.min(cap)));
+            }
+            if v.auto_layer {
                 // Rebaixado pelo ABR: se continuar ruim na 720p, desce para a 480p; limpo por um tempo,
                 // sobe um degrau (480p → 720p → original).
                 if is_congested {
@@ -791,9 +1026,13 @@ impl AbrController {
                     st.congested_streak = 0;
                     st.clean_while_down += 1;
                     let wait = PROMOTE_BASE_SECS << st.demotions.saturating_sub(1).min(3);
-                    let up = if v.layer == LAYER_ECONOMY && host.medium_available() { LAYER_MEDIUM } else { LAYER_ORIGINAL };
+                    let up = if v.layer == LAYER_ECONOMY && medium_available { LAYER_MEDIUM } else { LAYER_ORIGINAL };
                     if st.clean_while_down >= wait && host.auto_set_layer(id, up) {
                         st.clean_while_down = 0;
+                        if up == LAYER_ORIGINAL {
+                            // Se só ele estiver na original, ela recomeça perto do que a conexão aguentou.
+                            promoted_alone = st.capacity.take();
+                        }
                         let name = if up == LAYER_MEDIUM { "720p" } else { "a original" };
                         tracing::info!("ABR: espectador {} subiu para {name}", id.fmt_short());
                     }
@@ -801,8 +1040,19 @@ impl AbrController {
             }
         }
 
+        for (rate, cap) in [(&mut self.medium, medium_cap), (&mut self.economy, economy_cap)] {
+            match cap {
+                Some(c) => rate.lower_to(c.min(rate.kbps)),
+                None => rate.recover(),
+            }
+        }
+
+        let floor = Self::floor(target_kbps);
         if active == 0 {
-            self.effective = target_kbps;
+            self.effective = match promoted_alone {
+                Some(cap) => (cap * 9 / 10).clamp(floor, target_kbps),
+                None => target_kbps,
+            };
             self.clean_secs = 0;
             return self.effective;
         }
@@ -816,20 +1066,27 @@ impl AbrController {
                 let st = self.viewers.get_mut(id).expect("inserido acima");
                 if !demotable {
                     all_handled = false;
-                } else if st.congested_streak >= DEMOTE_AFTER_SECS && host.auto_set_layer(*id, first_step) {
-                    st.demotions += 1;
-                    st.congested_streak = 0;
-                    let name = if first_step == LAYER_MEDIUM { "720p" } else { "480p" };
-                    tracing::info!("ABR: espectador {} rebaixado para {name} (conexão dele)", id.fmt_short());
+                } else if st.congested_streak >= DEMOTE_AFTER_SECS {
+                    demote(host, *id, st, medium_available, &mut self.medium);
                 }
             }
             // Enquanto espera os 2 s para rebaixar, não mexe no bitrate dos outros.
             reduce_all = !all_handled;
         }
 
-        let floor = (target_kbps * 35 / 100).max(1200).min(target_kbps);
         if reduce_all {
-            self.effective = (self.effective * 82 / 100).max(floor);
+            // Quem não aguenta nem o piso da original desce de camada (inclusive o único espectador).
+            let at_floor = self.effective <= floor;
+            let mut best_cap = None;
+            for (id, demotable) in &congested {
+                let st = self.viewers.get_mut(id).expect("inserido acima");
+                best_cap = best_cap.max(st.capacity);
+                if *demotable && st.congested_streak >= DEMOTE_AFTER_SECS && (at_floor || !st.fits(floor)) {
+                    demote(host, *id, st, medium_available, &mut self.medium);
+                }
+            }
+            let step = self.effective * 82 / 100;
+            self.effective = best_cap.map_or(step, |c| step.min(c * 9 / 10)).max(floor);
             self.clean_secs = 0;
         } else if congested.is_empty() && self.effective < target_kbps {
             self.clean_secs += 1;
@@ -839,6 +1096,20 @@ impl AbrController {
             }
         }
         self.effective
+    }
+}
+
+/// Rebaixa um espectador da original para a melhor camada que a conexão dele sustenta.
+fn demote(host: &MediaHost, id: EndpointId, st: &mut AbrViewer, medium_available: bool, medium: &mut ExtraRate) {
+    let to = if medium_available && st.fits(MEDIUM_MIN_KBPS) { LAYER_MEDIUM } else { LAYER_ECONOMY };
+    if let (LAYER_MEDIUM, Some(cap)) = (to, st.capacity) {
+        medium.lower_to(cap);
+    }
+    if host.auto_set_layer(id, to) {
+        st.demotions += 1;
+        st.congested_streak = 0;
+        let name = if to == LAYER_MEDIUM { "720p" } else { "480p" };
+        tracing::info!("ABR: espectador {} rebaixado para {name} (~{:?} kbps)", id.fmt_short(), st.capacity);
     }
 }
 
@@ -906,6 +1177,7 @@ fn announce_original(shared: &Shared, original: &Layer, adapter_key: &str) {
 
 fn run_pipeline(
     shared: &Shared,
+    gen: u32,
     s: &VideoSettings,
     rx: &Receiver<VideoCmd>,
     ready: &mut Option<mpsc::SyncSender<Result<()>>>,
@@ -914,11 +1186,14 @@ fn run_pipeline(
     if !s.target.is_alive() {
         anyhow::bail!("a janela compartilhada foi fechada");
     }
+    shared.beat("abrindo a placa de vídeo");
     let d3d = D3D::new(Some(s.target.monitor()))?;
+    shared.beat("abrindo a captura");
     let mut cap = VideoSource::start(&d3d, &s.target, s.show_cursor)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let first = loop {
-        if shared.stop.load(Ordering::Relaxed) {
+        shared.beat("esperando a primeira imagem");
+        if shared.retired(gen) {
             return Ok(None);
         }
         if let Some(f) = cap.next_frame(Duration::from_millis(250))? {
@@ -949,12 +1224,14 @@ fn run_pipeline(
         learned.unwrap_or_default()
     );
     let mut low_latency = !NO_LOW_LATENCY.lock().unwrap().contains(&d3d.adapter_key);
+    shared.beat("criando o encoder");
     let mut original = build_original(&d3d, s, src, initial_kbps, learned.unwrap_or_default(), low_latency)?;
 
     // Autoteste: o encoder precisa devolver o primeiro quadro antes de anunciarmos a transmissão. Sem
     // isso, um encoder que trava logo no início (visto em GPUs antigas) fazia quem assiste ver a
     // imagem piscar a cada recriação e depois ficar preta.
     loop {
+        shared.beat("testando o encoder");
         // Já converte o primeiro quadro capturado na hora para que a prévia saia em milissegundos!
         original.offer(&first.texture, first.width, first.height, Instant::now(), now_us(), true)?;
         let t0 = Instant::now();
@@ -998,6 +1275,7 @@ fn run_pipeline(
     }
 
     let mut abr = AbrController::new(initial_kbps);
+    let mut stuck_check = Instant::now();
     let mut was_original_active = true;
     let mut last_frame = Instant::now();
     let mut window = Instant::now();
@@ -1006,7 +1284,8 @@ fn run_pipeline(
     let mut stalls: Vec<Instant> = Vec::new();
     let mut encoder_bound_secs = 0u32;
 
-    while !shared.stop.load(Ordering::Relaxed) {
+    while !shared.retired(gen) {
+        shared.beat("preparando as camadas");
         match rx.try_recv() {
             Ok(VideoCmd::Reconfigure(next)) => return Ok(Some(next)),
             Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
@@ -1031,17 +1310,20 @@ fn run_pipeline(
         // As camadas extras usam o mesmo tipo de encoder que já se provou funcionar na original.
         let mode = original.mode;
         let ll = low_latency;
+        let economy_rate = abr.economy_kbps();
         economy.manage(shared, want_economy, || {
-            Layer::new(&d3d, LAYER_ECONOMY, VideoCodec::H264, ew, eh, s.fps.min(30), ECONOMY_KBPS, mode, ll)
+            Layer::new(&d3d, LAYER_ECONOMY, VideoCodec::H264, ew, eh, s.fps.min(30), economy_rate, mode, ll)
         });
         let medium_fps = original.enc.config.fps;
-        let medium_rate = medium_kbps(original.kbps);
+        let medium_rate = abr.medium_kbps();
         medium.manage(shared, want_medium, || {
             Layer::new(&d3d, LAYER_MEDIUM, VideoCodec::H264, mw, mh, medium_fps, medium_rate, mode, ll)
         });
 
         let wait_ms = if want_original || want_economy || want_medium { 5 } else { 25 };
+        shared.beat("capturando");
         if let Some(frame) = cap.next_frame(Duration::from_millis(wait_ms))? {
+            shared.beat("convertendo a imagem");
             w_src += 1;
             last_frame = Instant::now();
             src = (frame.width, frame.height);
@@ -1056,6 +1338,7 @@ fn run_pipeline(
 
         if want_original {
             let preview_ref = if preview_on { shared.preview_sink.lock().unwrap().clone() } else { None };
+            shared.beat("codificando");
             let failure = match original.pump(shared, preview_ref.as_ref()) {
                 Ok((n, b, ms, k)) => {
                     (w_frames, w_bytes, w_ms) = (w_frames + n, w_bytes + b, w_ms + ms);
@@ -1077,6 +1360,7 @@ fn run_pipeline(
                     original.mode
                 };
                 tracing::warn!("encoder {} (modo {}) {why}; recriando no modo {mode}", original.enc.info.name, original.mode);
+                shared.beat("recriando o encoder travado");
                 original = rebuild_original(&d3d, s, src, original, mode, low_latency)?;
                 announce_original(shared, &original, &d3d.adapter_key);
                 // Ao subir para compatível/software a camada 720p deixa de existir.
@@ -1084,8 +1368,23 @@ fn run_pipeline(
                 host.request_keyframe_immediate(LAYER_ORIGINAL);
             }
         }
+        shared.beat("codificando 720p/480p");
         economy.pump(shared);
         medium.pump(shared);
+        shared.beat("ajustando a qualidade");
+
+        if stuck_check.elapsed() >= Duration::from_millis(100) {
+            stuck_check = Instant::now();
+            if host.any_stuck() {
+                let kbps = abr.relieve(shared.bitrate_kbps.load(Ordering::Relaxed), host);
+                if kbps != original.kbps {
+                    original.enc.set_bitrate(kbps * 1000);
+                    original.kbps = kbps;
+                }
+                medium.set_kbps(shared, abr.medium_kbps());
+                economy.set_kbps(shared, abr.economy_kbps());
+            }
+        }
 
         let el = window.elapsed();
         if el >= Duration::from_secs(1) {
@@ -1097,7 +1396,8 @@ fn run_pipeline(
                 shared.info.lock().unwrap().video[0] = Some(original.info());
                 shared.publish_info();
             }
-            medium.set_kbps(shared, medium_kbps(effective_kbps));
+            medium.set_kbps(shared, abr.medium_kbps());
+            economy.set_kbps(shared, abr.economy_kbps());
 
             let enc_fps = w_frames as f32 / el.as_secs_f32();
             let src_fps = w_src as f32 / el.as_secs_f32();
@@ -1118,7 +1418,9 @@ fn run_pipeline(
                     original.enc.info.name
                 );
                 let mode = original.mode;
+                shared.beat("recriando o encoder sem baixa latência");
                 original = rebuild_original(&d3d, s, src, original, mode, false)?;
+                shared.beat("encoder recriado");
                 announce_original(shared, &original, &d3d.adapter_key);
                 host.request_keyframe_immediate(LAYER_ORIGINAL);
                 economy.layer = None;
@@ -1148,9 +1450,9 @@ fn run_pipeline(
     Ok(None)
 }
 
-fn audio_loop(sources: Vec<Arc<SourceBuffer>>, host: &MediaHost, stop: &AtomicBool) -> Result<()> {
+fn audio_loop(sources: SharedSources, host: &MediaHost, stop: &AtomicBool) -> Result<()> {
     let mut enc = AudioEncoder::new(128_000)?;
-    let mixer = AudioMixer::new(sources);
+    let mixer = AudioMixer::shared(sources);
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let mut err = None;
     let mut silent_frames = 0u32;
@@ -1191,6 +1493,51 @@ fn audio_loop(sources: Vec<Arc<SourceBuffer>>, host: &MediaHost, stop: &AtomicBo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cria, usa e encerra o encoder da placa várias vezes, como ao recriar a camada durante a live.
+    /// `cargo test -p arca-engine --release encoder_restart -- --ignored --nocapture`
+    #[test]
+    #[ignore = "usa a placa de vídeo por ~1 min"]
+    fn encoder_restart_never_blocks() {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        let d3d = D3D::new(None).unwrap();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 1280,
+            Height: 720,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        unsafe { d3d.device.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap() };
+        let tex = tex.unwrap();
+        let mut slowest = Duration::ZERO;
+        for round in 0..60 {
+            let mut l = Layer::new(&d3d, LAYER_ORIGINAL, VideoCodec::H264, 1280, 720, 60, 6000, EncoderMode::Auto, round % 2 == 0).unwrap();
+            let mut out = 0;
+            for i in 0..40 {
+                l.offer(&tex, 1280, 720, Instant::now(), now_us() + i, true).unwrap();
+                if l.enc.can_accept() {
+                    let (t, pts) = l.pending.take().unwrap();
+                    l.enc.encode(&t, pts * 10).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(8));
+                while let Some(f) = l.enc.try_recv() {
+                    f.unwrap();
+                    out += 1;
+                }
+            }
+            let t0 = Instant::now();
+            drop(l);
+            slowest = slowest.max(t0.elapsed());
+            println!("{round}: {out} quadros, encerrou em {:?}", t0.elapsed());
+        }
+        assert!(slowest < Duration::from_secs(2), "{slowest:?}");
+    }
 
     #[test]
     fn medium_bitrate_follows_original() {

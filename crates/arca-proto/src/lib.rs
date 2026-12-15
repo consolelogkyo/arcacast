@@ -241,6 +241,42 @@ pub enum Peer {
     Hello { version: u16, profile: PeerProfile, status: PeerStatus },
     Profile(PeerProfile),
     Status(PeerStatus),
+    // Daqui para baixo só vai para quem anunciou `PRESENCE_VERSION` no Hello: versões antigas fecham a
+    // conexão ao receber uma variante que não conhecem.
+    Availability(Availability),
+    /// Mensagem de texto entre contatos. `id` serve para confirmar a entrega e descartar repetidas.
+    Chat { id: u64, text: String },
+    ChatAck { id: u64 },
+    /// Logo após o Hello de quem discou: identifica o pedido de amizade. O app redisca sozinho com o mesmo
+    /// `id`; um `id` novo é a pessoa pedindo de novo (ex.: depois de uma recusa).
+    FriendRequest { id: u64 },
+}
+
+/// Versão anunciada no Hello de presença a partir da qual existem status e mensagens. É separada da
+/// `PROTOCOL_VERSION` para não recusar salas com quem ainda não atualizou (o campo sempre foi ignorado).
+pub const PRESENCE_VERSION: u16 = 6;
+
+/// Status escolhido pela pessoa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Availability {
+    #[default]
+    Online,
+    Away,
+    Busy,
+    /// Conectada, mas quer aparecer como offline.
+    Offline,
+}
+
+/// Tamanho máximo de uma mensagem, em caracteres.
+pub const MAX_CHAT_CHARS: usize = 1000;
+
+/// Texto vindo de outra pessoa, pronto para mostrar: sem caracteres de controle (nem os invisíveis que
+/// invertem a direção do texto, usados para disfarçar links) e com no máximo `max` caracteres.
+pub fn clean_text(text: &str, max: usize) -> String {
+    let hidden = |c: char| matches!(c, '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+    let s: String = text.chars().filter(|&c| c == '\n' || !(c.is_control() || hidden(c))).take(max).collect();
+    s.trim().to_string()
 }
 
 impl Peer {

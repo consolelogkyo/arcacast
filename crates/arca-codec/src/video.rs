@@ -428,16 +428,37 @@ impl HwEncoder {
     }
 }
 
+/// Quanto esperar o driver encerrar o encoder antes de seguir sem ele.
+const TEARDOWN_WAIT: Duration = Duration::from_millis(1500);
+
 impl Drop for HwEncoder {
+    /// Encerra o encoder fora da thread de vídeo. Alguns drivers (visto na AMD RX 9070 XT, ao recriar o
+    /// encoder durante a transmissão) às vezes nunca voltam do encerramento: a thread de vídeo ficava
+    /// presa para sempre e a transmissão parava sem erro. Agora, se passar do prazo, ela segue.
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);
-        unsafe {
-            if let Ok(sd) = self.shared.transform.0.cast::<IMFShutdown>() {
-                let _ = sd.Shutdown();
+        let parts = SendPtr((self.shared.clone(), self.codec_api.take(), self._device_manager.take(), self.events_thread.take()));
+        let (done_tx, done_rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("arca-encoder-drop".into()).spawn(move || {
+            let parts = parts;
+            let SendPtr((shared, codec_api, manager, events)) = parts;
+            let t0 = Instant::now();
+            unsafe {
+                if let Ok(sd) = shared.transform.0.cast::<IMFShutdown>() {
+                    let _ = sd.Shutdown();
+                }
             }
-        }
-        if let Some(t) = self.events_thread.take() {
-            let _ = t.join();
+            tracing::debug!("encoder: Shutdown em {:?}", t0.elapsed());
+            if let Some(t) = events {
+                let _ = t.join();
+            }
+            tracing::debug!("encoder: eventos encerrados em {:?}", t0.elapsed());
+            drop((codec_api, manager, shared));
+            tracing::debug!("encoder: liberado em {:?}", t0.elapsed());
+            let _ = done_tx.send(());
+        });
+        if spawned.is_ok() && done_rx.recv_timeout(TEARDOWN_WAIT).is_err() {
+            tracing::warn!("o driver de vídeo não encerrou o encoder a tempo; seguindo sem esperar");
         }
     }
 }

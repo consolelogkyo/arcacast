@@ -3,10 +3,11 @@
 //! Otimizações v0.3:
 //! - Criado sob demanda apenas quando uma transmissão começa e destruído ao parar (0 MB extras na bandeja).
 //! - Centralização corrigida para escala de DPI do Windows (125%, 150%, 200%).
+//! - Posição e aparência vêm dos Ajustes (`Store.overlay`) e valem na hora, com a transmissão no ar.
 //! - Cache de coordenadas `(x, y)` e de JSON: zero chamadas `set_position` ou `emit_to` quando nada mudou.
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arca_capture::video::CaptureTarget;
 use serde_json::json;
@@ -21,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WDA_EXCLUDEFROMCAPTURE,
 };
 
+use crate::social::OverlayPos;
 use crate::state::AppState;
 
 pub const LABEL: &str = "overlay";
@@ -79,7 +81,7 @@ fn rect_of(target: &CaptureTarget) -> Option<RECT> {
             CaptureTarget::Camera { .. } => None,
             CaptureTarget::Monitor { handle, .. } => {
                 let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-                GetMonitorInfoW(HMONITOR(*handle as _), &mut mi).as_bool().then_some(mi.rcMonitor)
+                GetMonitorInfoW(HMONITOR(*handle as _), &mut mi).as_bool().then_some(mi.rcWork)
             }
         }
     }
@@ -102,12 +104,30 @@ fn target_in_front(target: &CaptureTarget, overlay: &WebviewWindow) -> bool {
     }
 }
 
+/// Canto onde o aviso fica, em pixels físicos. `size` = tamanho da janela do aviso.
+fn place(r: RECT, size: (i32, i32), pos: OverlayPos, scale: f64, over_window: bool) -> (i32, i32) {
+    let gap = (8.0 * scale).round() as i32;
+    let x = match pos {
+        OverlayPos::TopLeft | OverlayPos::BottomLeft => r.left + gap,
+        OverlayPos::Top | OverlayPos::Bottom => r.left + (r.right - r.left - size.0) / 2,
+        OverlayPos::TopRight | OverlayPos::BottomRight => r.right - size.0 - gap,
+    };
+    let y = match pos {
+        // Abaixo dos botões de minimizar e fechar da janela transmitida.
+        OverlayPos::TopRight if over_window => r.top + gap + (32.0 * scale).round() as i32,
+        OverlayPos::TopLeft | OverlayPos::Top | OverlayPos::TopRight => r.top + gap,
+        _ => r.bottom - size.1 - gap,
+    };
+    (x, y)
+}
+
 pub fn spawn_tracker(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut shown = false;
         let mut interactive = false;
         let mut last_pos: Option<(i32, i32)> = None;
         let mut last_payload: Option<String> = None;
+        let mut last_emit = Instant::now();
 
         loop {
             let hosting = app.state::<AppState>().hosting.load(Ordering::Acquire);
@@ -134,16 +154,22 @@ pub fn spawn_tracker(app: AppHandle) {
 
             let pending = state.all_pending_requests();
             let want_interactive = !pending.is_empty();
-            let rect = rect_of(&target).filter(|_| want_interactive || target_in_front(&target, &overlay));
+            let cfg = state.store.lock().unwrap().overlay.clone();
+            // Pedido para entrar aparece mesmo com o aviso desligado: é ele que tem os botões de aceitar.
+            let rect = rect_of(&target)
+                .filter(|_| want_interactive || (cfg.enabled && target_in_front(&target, &overlay)));
 
             let members = state.media.members();
             let payload = json!({
+                "cfg": cfg,
                 "viewers": members.len(),
                 "names": members.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
                 "pending": pending.iter().map(|p| json!({"id": p.id.to_string(), "name": p.name, "color": p.color})).collect::<Vec<_>>(),
             });
             let serialized = payload.to_string();
-            if last_payload.as_ref() != Some(&serialized) {
+            // Repete de tempos em tempos: a página do aviso pode ainda estar carregando na primeira vez.
+            if last_payload.as_ref() != Some(&serialized) || last_emit.elapsed() > Duration::from_secs(2) {
+                last_emit = Instant::now();
                 let _ = app.emit_to(LABEL, "overlay-state", payload);
                 last_payload = Some(serialized);
             }
@@ -160,9 +186,9 @@ pub fn spawn_tracker(app: AppHandle) {
             match rect {
                 Some(r) => {
                     let scale = overlay.scale_factor().unwrap_or(1.0);
-                    let phys_w = (logical_w * scale).round() as i32;
-                    let x = r.left + ((r.right - r.left) - phys_w) / 2;
-                    let y = r.top + (8.0 * scale).round() as i32;
+                    let size = ((logical_w * scale).round() as i32, (logical_h * scale).round() as i32);
+                    let over_window = matches!(target, CaptureTarget::Window { .. });
+                    let (x, y) = place(r, size, cfg.position, scale, over_window);
                     if last_pos != Some((x, y)) {
                         let _ = overlay.set_position(PhysicalPosition::new(x, y));
                         last_pos = Some((x, y));

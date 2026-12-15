@@ -1,17 +1,20 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { api, type AppInfo, type Contact, type FriendRequest, type HostReq, type Policy, type UpdateInfo } from './api';
+import {
+  api, type AppInfo, type Availability, type Chat, type Contact, type Prefs, type FriendRequest, type HostReq, type Policy, type UpdateInfo,
+} from './api';
 import { probeSupportedCodecs } from './player';
 import { sfx } from './sfx';
 import { isTauri } from './mock';
 import { TitleBar } from './components/TitleBar';
 import { Settings } from './components/Settings';
+import { ChatDock, ConfirmModal, inviteText } from './components/Social';
 import { CloseModal } from './components/CloseModal';
 import { UpdateModal } from './components/UpdateModal';
 import { CreateRoomModal, JoinPasswordModal, NotesModal } from './components/Modals';
 import { RELEASE_NOTES } from './releaseNotes';
 import { BootSplash, BOOT_REVEAL_MS, BOOT_TOTAL_MS } from './components/BootSplash';
-import { Broadcast } from './icons';
+import { Broadcast, Trash } from './icons';
 import { Hub } from './views/Hub';
 import { Setup } from './views/Setup';
 import { Room } from './views/Room';
@@ -19,10 +22,12 @@ import { Room } from './views/Room';
 type View =
   | { kind: 'hub' }
   | { kind: 'joining'; label: string }
-  | { kind: 'setup'; mode: 'new' | 'edit'; returnToRoom: boolean; commonCodecs?: ('h264' | 'hevc' | 'av1')[] }
+  | { kind: 'setup' }
   | { kind: 'room'; directFallbackCode?: string | null; animKey: number };
 
-interface Toast { id: number; msg: string; error?: boolean }
+interface Toast { id: number; msg: string; error?: boolean; action?: { label: string; run: () => void } }
+/** Escolha de tela e áudio aberta por cima da sala, que continua montada (nada para de transmitir nem de tocar). */
+interface Editor { mode: 'new' | 'edit'; commonCodecs?: ('h264' | 'hevc' | 'av1')[] }
 
 export default function App() {
   const [info, setInfo] = useState<AppInfo | null>(null);
@@ -44,6 +49,16 @@ export default function App() {
   const [updatePostponed, setUpdatePostponed] = useState(false);
   const [autoUpdate, setAutoUpdate] = useState(true);
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
+  const [editor, setEditor] = useState<Editor | null>(null);
+  const [prefs, setPrefs] = useState<Prefs>({
+    availability: 'online', autoAwayMin: 10, overlay: { enabled: true, position: 'top', style: 'auto', opacity: 100, notifyPeople: true },
+  });
+  const [chats, setChats] = useState<Record<string, Chat>>({});
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatWith, setChatWith] = useState<string | null>(null);
+  const [roomCode, setRoomCode] = useState<string | null>(null);
+  const [leavingFor, setLeavingFor] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<Contact | null>(null);
   const [passwordPrompt, setPasswordPrompt] = useState<{ code: string; wrong: boolean } | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   // Bolinha em "Novidades" até a pessoa abrir as notas da versão atual.
@@ -56,16 +71,44 @@ export default function App() {
     try { localStorage.setItem('arca.notes.seen', RELEASE_NOTES[0]?.version ?? ''); } catch { /* ignore */ }
   };
 
-  const notify = useCallback((msg: string, error?: boolean) => {
+  const notify = useCallback((msg: string, error?: boolean, action?: Toast['action']) => {
     if (error) sfx.error();
     const id = Date.now() + Math.random();
-    setToasts((t) => [...t.slice(-2), { id, msg, error }]);
-    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
+    setToasts((t) => [...t.slice(-2), { id, msg, error, action }]);
+    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), action ? 7000 : 4000);
   }, []);
 
   const refreshContacts = useCallback(() => {
     if (!document.hidden) api.listContacts().then(setContacts).catch(() => {});
   }, []);
+
+  const refreshChats = useCallback(() => { api.listChats().then(setChats).catch(() => {}); }, []);
+
+  const openChat = useCallback((id: string) => {
+    setChatOpen(true);
+    setChatWith(id);
+    void api.readChat(id).then(refreshChats).catch(() => {});
+  }, [refreshChats]);
+
+  // O aviso de mensagem só lê o estado atual (contatos, conversa aberta, status) na hora em que ela chega.
+  const now = useRef({ contacts, chatWith, prefs });
+  now.current = { contacts, chatWith: chatOpen ? chatWith : null, prefs };
+  const onChatEvent = useCallback((id: string, incoming: boolean) => {
+    const { contacts: list, chatWith: open, prefs: p } = now.current;
+    if (!incoming) return refreshChats();
+    if (open === id && !document.hidden) return void api.readChat(id).then(refreshChats).catch(() => {});
+    refreshChats();
+    if (p.availability === 'busy') return;
+    sfx.message();
+    // Só o nome: a tela pode estar sendo compartilhada.
+    const nick = list.find((c) => c.id === id)?.nick ?? 'Um contato';
+    notify(`${nick} mandou uma mensagem.`, false, { label: 'Abrir', run: () => openChat(id) });
+  }, [notify, openChat, refreshChats]);
+
+  const changeAvailability = useCallback((availability: Availability) => {
+    setPrefs((p) => ({ ...p, availability }));
+    api.setAvailability(availability).catch((e) => notify(String(e), true));
+  }, [notify]);
 
   const refreshRequests = useCallback(() => {
     api.listFriendRequests().then(setRequests).catch(() => {});
@@ -89,6 +132,8 @@ export default function App() {
     const revealTimer = window.setTimeout(() => setHubReady(true), reduced ? 200 : BOOT_REVEAL_MS);
     const bootTimer = window.setTimeout(() => setBooting(false), reduced ? 550 : BOOT_TOTAL_MS);
     api.appInfo().then(setInfo);
+    api.getPrefs().then((p) => p && setPrefs(p)).catch(() => {});
+    refreshChats();
     probeSupportedCodecs().then((c) => api.setDecoders(c)).catch(() => {});
     refreshContacts();
     refreshRequests();
@@ -105,12 +150,14 @@ export default function App() {
       sfx.roomLeave();
       setInRoom(false);
       setHostReq(null);
+      setEditor(null);
       setView({ kind: 'hub' });
       if (e.payload) notify(e.payload);
     });
     const un5 = listen('room-pending', () => {
       setView({ kind: 'joining', label: 'Pedido enviado. Aguardando o anfitrião aceitar sua entrada na sala…' });
     });
+    const un7 = listen<{ id: string; incoming: boolean }>('chat', (e) => onChatEvent(e.payload.id, e.payload.incoming));
     const un6 = listen('close-requested', () => {
       setClosePrompt(true);
     });
@@ -124,9 +171,10 @@ export default function App() {
       un4.then((f) => f());
       un5.then((f) => f());
       un6.then((f) => f());
+      un7.then((f) => f());
       clearInterval(t);
     };
-  }, [refreshContacts, refreshRequests, notify]);
+  }, [refreshContacts, refreshRequests, refreshChats, onChatEvent, notify]);
 
   // Procura atualização ao abrir (depois da abertura) e a cada 4 h; nunca incomoda se estiver offline.
   useEffect(() => {
@@ -156,6 +204,12 @@ export default function App() {
     }
   };
 
+  // Código da sala atual, para os convites da conversa.
+  useEffect(() => {
+    if (!inRoom) return setRoomCode(null);
+    if (chatOpen) api.roomStatus().then((r) => setRoomCode(r?.roomCode ?? null)).catch(() => {});
+  }, [inRoom, chatOpen, view]);
+
   // Feedback sonoro e visual de eventos da sala (entradas, saídas, pedidos, fallback de codec).
   useEffect(() => {
     if (!isTauri || !inRoom) return;
@@ -174,6 +228,7 @@ export default function App() {
         notify(`Codec ajustado automaticamente para H.264 (compatibilidade com ${name})`);
       } else if (type === 'stream-rejected') {
         setHostReq(null);
+        setEditor(null);
         notify(reason ?? 'Limite de transmissões na sala atingido', true);
       }
     });
@@ -232,13 +287,39 @@ export default function App() {
       setHostReq(req);
       setStartedAt(Date.now());
       setInRoom(true);
-      setView({ kind: 'room', animKey: wasInRoom ? 0 : Date.now() });
+      setEditor(null);
+      setView((v) => (wasInRoom && v.kind === 'room' ? v : { kind: 'room', animKey: wasInRoom ? 0 : Date.now() }));
     } else {
       await api.updateHost(req);
       setHostReq(req);
-      setView({ kind: 'room', animKey: 0 });
-      notify('Transmissão atualizada.');
+      setEditor(null);
+      notify('Pronto. A transmissão continuou no ar.');
     }
+  };
+
+  const addContact = async (code: string, nick: string) => {
+    try {
+      await api.addContact(code, nick);
+      refreshContacts();
+      refreshRequests();
+      notify('Pedido de amizade enviado. Quando a pessoa aceitar no ArcaCast dela, vocês aparecem online um para o outro.');
+    } catch (e) { notify(String(e), true); }
+  };
+
+  const unread = Object.entries(chats).filter(([, c]) => c.unread > 0);
+  const unreadCount = unread.reduce((n, [, c]) => n + c.unread, 0);
+  // Abre na mensagem nova mais recente; sem nenhuma, na última conversa.
+  const toggleChats = () => {
+    if (chatOpen) return setChatOpen(false);
+    const newest = [...(unread.length ? unread : Object.entries(chats))]
+      .sort(([, a], [, b]) => (b.messages.at(-1)?.at ?? 0) - (a.messages.at(-1)?.at ?? 0))[0]?.[0];
+    const id = unread.length ? newest : chatWith ?? newest;
+    if (id) openChat(id); else setChatOpen(true);
+  };
+  const joinFromChat = (code: string) => {
+    if (inRoom) return setLeavingFor(code);
+    setChatOpen(false);
+    void joinRoomByCode(code);
   };
 
   const stopMyStream = async () => {
@@ -262,6 +343,7 @@ export default function App() {
 
       <TitleBar
         onSettings={() => setSettings(true)}
+        chats={{ open: chatOpen, unread: unreadCount, toggle: toggleChats }}
         onMockClose={() => setClosePrompt(true)}
         status={(
           <>
@@ -293,22 +375,19 @@ export default function App() {
             onProfile={async (nick, color) => {
               try { await api.setProfile(nick, color); setInfo(await api.appInfo()); } catch (e) { notify(String(e), true); }
             }}
-            onStartStream={() => setView({ kind: 'setup', mode: 'new', returnToRoom: false })}
+            onStartStream={() => setView({ kind: 'setup' })}
             onCreateRoom={() => setCreateRoomOpen(true)}
             version={info.version}
             notesUnseen={!notesSeen}
             onShowNotes={openNotes}
             onReturnRoom={() => setView({ kind: 'room', animKey: 0 })}
             onJoinRoom={(code) => void joinRoomByCode(code)}
-            onAddContact={async (code, nick) => {
-              try {
-                await api.addContact(code, nick);
-                refreshContacts();
-                refreshRequests();
-                notify('Pedido de amizade enviado. Quando a pessoa aceitar no ArcaCast dela, vocês aparecem online um para o outro.');
-              } catch (e) { notify(String(e), true); }
-            }}
-            onRemoveContact={async (id) => { await api.removeContact(id); refreshContacts(); }}
+            onAddContact={addContact}
+            onRemoveContact={setRemoving}
+            availability={prefs.availability}
+            onAvailability={changeAvailability}
+            chats={chats}
+            onOpenChat={openChat}
           />
         )}
 
@@ -330,12 +409,10 @@ export default function App() {
         {view.kind === 'setup' && (
           <div className="view-fade" style={{ flex: 1, display: 'flex', minWidth: 0, minHeight: 0 }}>
             <Setup
-              mode={view.mode}
-              initial={view.mode === 'edit' ? hostReq : null}
-              commonCodecs={view.commonCodecs}
+              mode="new"
               inExistingRoom={inRoom}
-              onCancel={() => setView(view.returnToRoom ? { kind: 'room', animKey: 0 } : { kind: 'hub' })}
-              onSubmit={(req) => startOrUpdateStream(req, view.mode)}
+              onCancel={() => setView({ kind: 'hub' })}
+              onSubmit={(req) => startOrUpdateStream(req, 'new')}
             />
           </div>
         )}
@@ -349,17 +426,102 @@ export default function App() {
             startedAt={startedAt}
             windowVisible={windowVisible}
             onHostReqChange={setHostReq}
-            onOpenSetup={(mode, commonCodecs) => setView({ kind: 'setup', mode, returnToRoom: true, commonCodecs })}
+            onOpenSetup={(mode, commonCodecs) => setEditor({ mode, commonCodecs })}
+            covered={editor !== null}
+            contacts={contacts}
+            onAddContact={(code, nick) => void addContact(code, nick)}
+            onOpenChat={openChat}
             onStopMyStream={stopMyStream}
             onLeaveRoom={leaveRoom}
             notify={notify}
           />
         )}
+
+        {editor && view.kind === 'room' && (
+          <div className="setup-layer view-fade">
+            <Setup
+              mode={editor.mode}
+              initial={editor.mode === 'edit' ? hostReq : null}
+              commonCodecs={editor.commonCodecs}
+              inExistingRoom
+              onCancel={() => setEditor(null)}
+              onSubmit={(req) => startOrUpdateStream(req, editor.mode)}
+            />
+          </div>
+        )}
       </div>
+
+      {chatOpen && (
+        <ChatDock
+          contacts={contacts}
+          chats={chats}
+          selected={chatWith}
+          myAvailability={prefs.availability}
+          roomCode={roomCode}
+          onSelect={openChat}
+          onSend={async (id, text) => { await api.sendChat(id, text); refreshChats(); }}
+          onInvite={async (c) => {
+            const room = await api.roomStatus();
+            if (!room) return;
+            if (room.members.some((m) => m.id === c.id)) return notify(`${c.nick} já está nesta sala.`);
+            await api.sendChat(c.id, inviteText(room.roomCode));
+            refreshChats();
+          }}
+          onJoin={joinFromChat}
+          onClear={(id) => void api.clearChat(id).then(refreshChats)}
+          onClose={() => setChatOpen(false)}
+        />
+      )}
+
+      {leavingFor && (
+        <ConfirmModal
+          title="Trocar de sala?"
+          confirm="Trocar de sala"
+          onCancel={() => setLeavingFor(null)}
+          onConfirm={() => {
+            const code = leavingFor;
+            setLeavingFor(null);
+            setChatOpen(false);
+            setHostReq(null);
+            setEditor(null);
+            setInRoom(false);
+            void joinRoomByCode(code);
+          }}
+        >
+          <div className="dim small" style={{ lineHeight: 1.55 }}>
+            Você sai da sala atual para entrar na outra.{live ? ' Sua transmissão é encerrada.' : ''}
+          </div>
+        </ConfirmModal>
+      )}
+
+      {removing && (
+        <ConfirmModal
+          title={`Remover ${removing.nick} dos contatos?`}
+          confirm={<><Trash /> Remover</>}
+          onCancel={() => setRemoving(null)}
+          onConfirm={() => {
+            const c = removing;
+            setRemoving(null);
+            if (chatWith === c.id) setChatWith(null);
+            void api.removeContact(c.id)
+              .then(() => { refreshContacts(); refreshChats(); notify(`${c.nick} saiu dos seus contatos.`); })
+              .catch((e) => notify(String(e), true));
+          }}
+        >
+          <div className="dim small" style={{ lineHeight: 1.55 }}>
+            Vocês deixam de se ver online e de trocar mensagens, e a conversa é apagada. Para voltar atrás, você precisa
+            adicionar {removing.nick} de novo pelo código.
+          </div>
+        </ConfirmModal>
+      )}
 
       {settings && (
         <Settings
           info={info}
+          prefs={prefs}
+          onPrefs={setPrefs}
+          onAvailability={changeAvailability}
+          onShowNotes={() => { setSettings(false); openNotes(); }}
           autoUpdate={autoUpdate}
           onAutoUpdate={(v) => { setAutoUpdate(v); void api.setAutoUpdate(v); }}
           onCheckUpdate={checkUpdateNow}
@@ -384,7 +546,7 @@ export default function App() {
       )}
       {closePrompt && <CloseModal inRoom={inRoom} live={live} onCancel={() => setClosePrompt(false)} />}
 
-      <div className="toast-stack">
+      <div className={`toast-stack ${chatOpen ? 'up' : ''}`}>
         {/* No Hub os pedidos ficam na lista de contatos; nas outras telas aparecem aqui embaixo. */}
         {requests.length > 0 && view.kind !== 'hub' && (
           <div className="toast">
@@ -395,7 +557,16 @@ export default function App() {
             </div>
           </div>
         )}
-        {toasts.map((t) => <div key={t.id} className={`toast ${t.error ? 'error' : ''}`}>{t.msg}</div>)}
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.error ? 'error' : ''}`}>
+            <div className="row">
+              <span className="grow">{t.msg}</span>
+              {t.action && (
+                <button className="btn sm light" onClick={() => { t.action!.run(); setToasts((l) => l.filter((x) => x.id !== t.id)); }}>{t.action.label}</button>
+              )}
+            </div>
+          </div>
+        ))}
       </div>
     </div>
   );

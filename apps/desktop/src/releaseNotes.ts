@@ -9,6 +9,22 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.2.0',
+    date: '15/12/2026',
+    items: [
+      'Internet ruim ou ping alto: a imagem agora fica lisa. O ArcaCast atrasa um pouquinho ou baixa a qualidade só para quem precisa, em vez de travar.',
+      'Troque a janela, a tela, a câmera ou o som de um programa sem parar a transmissão: "Trocar tela" e "Escolher apps", dentro da sala.',
+      'Conversas: clique no balão no alto da janela para falar com qualquer amigo online, mesmo no meio de uma transmissão, e chamar para a sala. As mensagens vão direto de um PC para o outro e somem ao fechar o ArcaCast.',
+      'Status Online, Ausente, Ocupado e Offline, embaixo do seu nome.',
+      'Adicione alguém da sala aos contatos pelo ícone ao lado do nome. E, se um pedido de amizade for recusado, dá para pedir de novo.',
+      'Quando o caminho direto até alguém demora a abrir, o ArcaCast continua tentando sozinho e explica o motivo.',
+      'O aviso de que a qualidade baixou agora é pequeno e some sozinho.',
+      'Ajustes de cara nova. Em "Aviso ao vivo" você escolhe onde e como aparece o aviso de que está transmitindo.',
+      'Remover um contato agora pede confirmação.',
+      'Funciona junto com quem está na 1.1.x, mas status e mensagens só aparecem entre quem já atualizou.',
+    ],
+  },
+  {
     version: '1.1.1',
     date: '02/12/2026',
     items: [

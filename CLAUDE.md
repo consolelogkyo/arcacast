@@ -1,6 +1,6 @@
 # CLAUDE.md — Guia de Contexto e Decisões Técnicas do ArcaCast
 
-Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.1.1)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
+Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.2.0)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
 
 > **Regra de handoff:** toda mudança relevante atualiza **este arquivo** (o porquê) e o **`docs/CHANGELOG.md`** (o quê, versão mais nova no topo). Antes de mexer, leia os dois e confirme o estado real compilando e testando (comandos na seção 4).
 
@@ -13,7 +13,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 
 ---
 
-## 2. Histórico de Modificações (v0.2 → v1.1.1) e Por Que Foram Feitas
+## 2. Histórico de Modificações (v0.2 → v1.2.0) e Por Que Foram Feitas
 
 ### A. Prévia Local do Host em 60 FPS (Zero-Copy) & Corte de Carga em GPU/CPU (v0.3.0)
 - **Problema na v0.2:** A prévia de quem transmitia era gerada a **1 FPS** copiando a textura nativa inteira (8–33 MB) para RAM com `CopyResource` + `Map(D3D11_MAP_READ)` síncrono dentro da thread crítica `arca-video`, com downscale e JPEG na CPU e Base64 via JSON IPC. Retorno visual travado e *pipeline stalls* de GPU a cada 1 s.
@@ -41,6 +41,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - **`relay_slots` na árvore (*v0.5.0: obrigatório, `AUTO_RELAY_SLOTS = 2` em `commands.rs`*):** a sala só escala para 10–15 pessoas se os espectadores repassarem; com a opção desligada por todos, o upload inteiro caía em quem transmite. Não há mais escolha na UI; `Store.relay_slots` ficou só para ler arquivos antigos. `ViewerSlot::free_slots()` subtrai filhos diretos ativos; repassadores nunca aceitam acima de `max_direct`.
 - **Anti-Keyframe Storm:** `KEYFRAME_COOLDOWN = 1,2 s` (exceto pedidos forçados por troca de formato/camada).
 - **Envio sem Head-of-Line Blocking:** `video_writer` manda até 4 quadros concorrentes, cada um num stream QUIC, e faz `reset` do que passar do prazo.
+  - ⚠️ **Os números de rede e ABR desta seção (prazo, reordenação, limites do ABR) são históricos; os atuais estão na seção N (v1.2.0).**
   - *v0.4.0:* o prazo agora é `max(450 ms, 3 × RTT)` até 900 ms, e o **quadro mais antigo tem prioridade** (antes o mais novo tinha, o que fazia o anterior chegar por último ou estourar o prazo sob congestionamento).
 - **Janela de reordenação no receptor:** *v0.4.0:* `1,5 × RTT + 25 ms`, entre 60 e 350 ms, recalculada a cada 0,5 s, segurando até 24 quadros. Os 35 ms fixos da v0.3 descartavam quadros que só esperavam uma retransmissão QUIC (≥ 1 RTT), causando congelamentos e pedidos de keyframe em internet real.
 - **Troca `ORIGINAL ↔ 480p` ao vivo (`Control::SetLayer`) + DTX de áudio:** na mesma conexão QUIC, sem reconectar; `audio_loop` suprime pacotes após 5 frames de silêncio digital (100 ms).
@@ -117,7 +118,44 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 - **Carência do ABR:** `AbrViewer::settle` ignora congestionamento por `SETTLE_SECS` (3 s) depois de entrar ou trocar de camada.
 - **Espectador espera o keyframe da camada:** quadros comuns de uma camada que ainda não começou ficam em `early` (até `STRAY_MAX` = 30 em `EARLY_MAX_AGE` = 1 s) e entram no `hold` quando o keyframe chega. Antes, o quadro seguinte chegando antes do keyframe (streams paralelos) gerava `RequestKeyframe` e ~1 s de tela preta na entrada; e restos da camada anterior faziam o espectador voltar para ela. Keyframe perdido de verdade não depende desse limite: o host faz `reset` do stream que estoura o prazo (ou a leitura passa de 1,2 s) e o espectador recebe isso como erro, que já manda `RequestKeyframe` na hora. Se mexer no `early`, mantenha esse caminho.
 - **Câmera que não liga (`CameraProblem` em `camera.rs`):** o Windows não tem um código próprio para "privacidade negou": o mesmo `0xC00D3704` (`MF_E_HW_MFT_FAILED_START_STREAMING`) aparece com a câmera bloqueada e com ela em uso por outro app. Por isso `camera_error` lê `ConsentStore\webcam` (`HKCU`, `HKCU\...\NonPackaged` e `HKLM`, valor `Value` = `Deny`) para escolher entre `Privacy` e `Busy`. O erro tipado chega a `HostStats::error_kind` → `host_status.errorKind`; a UI mostra o texto do erro e, em `camera_privacy`, o botão que chama `open_camera_privacy` (`ms-settings:privacy-webcam`). Códigos estáveis em vez de comparar frases (ver backlog sobre `friendlyReason`).
+- *v1.2.0:* o `early` passou a guardar até 120 quadros por 3 s (com ping alto são dezenas em voo).
 - **Para reproduzir:** `tools/scripts/test-pattern.ps1` com um timer que alterna `ClientSize` entre 1280×720 e 1280×768 a cada 3 s + `arca stream host --window "ArcaCast Test Pattern"`; e `arca stream watch` contra ele olhando `drop=` na linha do host.
+
+### N. v1.2.0 — Imagem lisa em rede ruim, pontes, social e troca ao vivo
+Pedidos do dono do projeto a partir do uso real. Regra que ele deu para a rede: **evitar travar sempre, mesmo que custe atraso ou qualidade**.
+
+**"Sem caminho direto neste repassador"**
+- **O que é:** o vídeo só vai por caminho UDP direto (invariante 2). Quando o roteador/provedor de um dos lados não deixa (CGNAT, VPN, 4G), o host manda a pessoa para uma ponte, outro espectador. A frase aparecia quando a **ponte** também não tinha caminho direto até ela, e a mensagem da ponte virava o erro final, mesmo com a internet boa.
+- **Causas no código:** a ponte recusava antes de dar tempo ao iroh (que refaz a tentativa a cada 5 s); quem voltava da ponte era mandado para a mesma ponte até a sessão cair; e a ponte recusava quem tinha acabado de entrar porque a lista da sala ainda não tinha chegado.
+- **Agora:** `DIRECT_WAIT_BRIDGE` (6,5 s, cobre duas tentativas) e `DIRECT_WAIT_ROOT` (3 s); até `MAX_BRIDGES` (3) pontes por vez, a mesma só depois de `BRIDGE_RETRY` (45 s); ponte que falha devolve a pessoa ao host, que continua tentando; o espectador reconecta sem fechar a sessão. Coberto por teste em `media.rs`.
+- **Limite que continua:** se ninguém na sala alcança a pessoa por caminho direto, não há imagem (sem TURN, regra de custo zero). A UI explica em linguagem comum (`PathHelp.tsx`) e tenta de novo a cada 12 s.
+
+**Imagem lisa**
+- **Controle de congestionamento próprio (`arca-net/src/congestion.rs`):** o CUBIC do QUIC corta a velocidade a cada pacote perdido; com ping alto ou Wi-Fi isso derrubava uma conexão de 30 Mbps para menos de 1. O nosso só recua com fila crescendo ou perda ≥ 10 %.
+- **Relógio de reprodução (`playout.rs` + thread no `viewer.rs`):** cada quadro tem hora marcada. O atraso extra é só o que a conexão precisa (poucos ms em rede boa, até 1,5 s) e encolhe devagar. Áudio acompanha com o buffer elástico do `mixer.rs` (toca 2 % mais rápido/devagar em vez de cortar). Quem repassa não espera o relógio: repassa na chegada.
+- **Congestionamento = fila parada no envio (`lag_ms`), não ping.** Medido pela confirmação de cada quadro, descontado o ping. Antes o prazo só valia até o dado entrar no buffer do QUIC (10 MB), e o host não percebia que o espectador estava vendo vídeo velho. Nunca volte a usar RTT alto como sinal de rede ruim: rebaixa quem só está longe.
+- `FRAME_SEND_DEADLINE` 2,5 s; para de empilhar em `SKIP_LAG_MS` (900) e recomeça com keyframe; `STUCK_LAG_MS` (400) chama o `AbrController::relieve` na hora, sem esperar a rodada de 1 s. Reordenação: `3 × RTT + 150 ms`, entre 250 ms e 2 s.
+- **ABR:** mede a banda que a conexão entregou e vai direto para o que cabe; a 480p também desce (até 350 kbps); um único espectador que não aguenta o piso da original também é rebaixado. Escolha manual vale 30 s. Nos primeiros 12 × RTT a tolerância de fila é 5 × o ping (`SendTrack::over`): a janela ainda está abrindo, e sem isso quem está longe caía para 480p logo ao entrar.
+- **Medir:** `cargo test -p arca-engine --release netsim -- --ignored --nocapture --test-threads=1` (~4 min) simula seis conexões e mostra o que aparece NA TELA. ⚠️ É simulação: ainda não foi testado entre dois PCs com internet ruim de verdade.
+- **Limite:** quem recebe de um repassador não pode ser rebaixado (só a original é repassada).
+
+**Thread de vídeo que não volta (`watch_video` em `host.rs`):** o `Layer::stalled` não cobre uma chamada do driver que nunca retorna. Sem sinal de vida por 5 s, a thread é abandonada e outra começa do zero. O encerramento do encoder também roda fora dela (`TEARDOWN_WAIT`). A causa do travamento original (visto uma vez na RX 9070 XT) **não foi encontrada**; a recuperação foi provada injetando a falha.
+
+**Trocar sem parar:** `update_host` compara o pedido com o atual e só mexe no que mudou. Áudio (`AudioRig`) entra e sai por app sem tocar no vídeo nem nos outros apps. Na UI, o `Setup` abre **por cima** da sala (a `Room` continua montada; não troque a view, isso derrubaria a prévia e as telas assistidas). Em `player.ts`, um `info` com o mesmo vídeo não pode zerar o decodificador: isso congelava todo mundo a cada mudança de áudio.
+
+**Social (`presence.rs`, `social.rs`, `Social.tsx`)**
+- **Compatibilidade:** `PRESENCE_VERSION = 6`, separada do `PROTOCOL_VERSION` (continua 5). As variantes novas de `Peer` só vão para quem anuncia ≥ 6, então 1.1.x e 1.2.0 convivem na sala. Uma 1.1.x não vê status nem recebe mensagem, e vê quem está "Offline" como online (a UI não tem como evitar).
+- **Segurança das mensagens:** só entre contatos dos dois lados, pela conexão QUIC já autenticada pela chave de cada um, sem servidor no meio. Até 1000 caracteres, `clean_text` tira caracteres de controle, invisíveis e de inversão de texto, `ChatGate` limita a 15 seguidas e 2 por segundo. A UI mostra texto puro, sem HTML nem link clicável. Ficam **só na memória**, nunca no disco nem no log. Não adicione link clicável, anexo ou prévia sem rever isso.
+- **Painel de conversas (`ChatDock`):** lista de contatos de um lado, conversa do outro, aberto pelo balão da barra de título em qualquer tela. "Chamar para a sala" manda o código `ARCA-` no texto; do outro lado **só esse formato** vira um botão "Entrar na sala" (confirma antes se a pessoa já está noutra sala).
+- **Pedido de amizade tem identidade (`Peer::FriendRequest { id }`, `Store::admits_request`):** o app de quem pediu redisca sozinho a cada poucos segundos, então "recusado" não pode ser só uma lista de ignorados (era assim, e pedir de novo nunca mais aparecia). Agora `Contact.request` muda cada vez que a pessoa é adicionada; o mesmo `id` recusado fica quieto, um `id` novo volta a avisar. Depois de `MAX_REFUSALS` (3) recusas não avisa mais. Quem foi removido dos contatos também só volta com pedido novo.
+- **Remover contato** corta a conexão na hora, apaga a conversa e põe em `ignored` (não volta como pedido).
+- **Offline** = aparecer desconectado: também não anuncia a sala. Ausente automático (`auto_away_min`, padrão 10) não vale dentro de sala.
+
+**Interface:** `Settings.tsx` tem navegação lateral (`PAGES`); assunto novo = página nova, sem empilhar na lista. Aviso "ao vivo" configurável em `Store.overlay` (6 posições, 4 aparências, transparência); pedido de entrada aparece mesmo com o aviso desligado. O aviso de 720p/480p some em 6 s e não repete antes de 5 min: o dono do projeto vetou aviso fixo sobre a imagem. Excluir contato sempre confirma (`ConfirmModal`). O painel "Sua transmissão" tem três colunas com a mesma estrutura (rótulo, controle de 30 px, uma linha de explicação); coisa nova ali segue esse molde. Na lista da sala, as ações são ícones na própria linha (o dono vetou botão embaixo do nome). `select.input` usa seta própria: não volte para a do navegador, que cola na borda.
+
+**Ambiente de teste num PC só:** `tools/scripts/ambiente-teste.ps1` abre 3 cópias do app compilado (Ana, Beto, Caio) com dados em `target/ambiente-teste`, sem tocar no app instalado (`-Fechar`, `-Zerar`).
+
+**Testar o app de verdade sozinho:** abra `target/release/arcacast.exe` com `ARCA_PROFILE` e `WEBVIEW2_USER_DATA_FOLDER` próprios e `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=N`; dá para dirigir a tela e chamar os comandos pelo protocolo do DevTools. Apague os perfis de teste depois.
 
 ---
 
@@ -126,7 +164,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 2. **Nunca envie vídeo contínuo quando `!arca_net::is_direct(&conn)` após `HOLEPUNCH_GRACE`.** Os relays públicos da n0 servem só para sinalização/controle e *hole punching*.
 3. **Mantenha a compatibilidade do `store.json` (`#[serde(default)]`)** em `%APPDATA%\ArcaCast\store.json` para não apagar contatos.
 4. **Confira permissões Tauri v2 em `apps/desktop/src-tauri/capabilities/default.json`** ao usar `@tauri-apps/api/window` no frontend (ex.: `allow-outer-position` para PiP). Janelas novas criadas pelo frontend precisam de rótulo coberto em `windows` (hoje `main`, `overlay`, `pip-*`).
-5. **Protocolo (`crates/arca-proto`) usa `postcard`, que codifica o índice da variante:** variante nova de enum vai sempre no **fim**, e qualquer mudança no fio exige **incrementar `PROTOCOL_VERSION`**. Única exceção aceita: variante nova no fim que só é enviada quando o outro lado optou pelo recurso (ex.: `PasswordRequired` só em sala com senha); nunca mude campos de structs existentes (`RoomSnapshot`, `Control::Hello`...), isso sempre exige subir a versão.
+5. **Protocolo (`crates/arca-proto`) usa `postcard`, que codifica o índice da variante:** variante nova de enum vai sempre no **fim**, e qualquer mudança no fio exige **incrementar `PROTOCOL_VERSION`**. Única exceção aceita: variante nova no fim que só é enviada quando o outro lado optou pelo recurso (ex.: `PasswordRequired` só em sala com senha; `Peer::Chat` só para quem anuncia `PRESENCE_VERSION` ≥ 6); nunca mude campos de structs existentes (`RoomSnapshot`, `Control::Hello`...), isso sempre exige subir a versão.
 6. **Quem espera keyframe precisa pedir um.** Todo caminho que põe um espectador em `resync` deve resultar em `keyframe_needed` (o cooldown protege contra tempestade).
 7. **Não leia/grave código-fonte com `Get-Content`/`Set-Content` do PowerShell 5.1:** eles corrompem UTF-8 (acentos). Use as ferramentas de edição ou `bash`/`node`.
 8. **Não remova o watchdog do encoder** (`Layer::stalled` / recriação em `run_pipeline`). Encoder de hardware travado em silêncio era a causa do "0 fps com a tela mexendo". Erro do encoder na thread `arca-video` não pode derrubar a transmissão: recria a camada.

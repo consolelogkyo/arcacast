@@ -1,31 +1,56 @@
 //! Rede P2P do ArcaCast sobre iroh (QUIC com hole punching; relays públicos só para sinalização).
 
+pub mod congestion;
 pub mod identity;
 pub mod media;
+pub mod playout;
 pub mod presence;
 pub mod probe;
 pub mod room;
 
+use std::sync::Arc;
+
 use anyhow::Result;
-use iroh::endpoint::presets;
+use iroh::endpoint::{presets, QuicTransportConfig};
 use iroh::{Endpoint, SecretKey};
 
 /// ALPN da sonda de conectividade.
 pub const ALPN_PROBE: &[u8] = b"arcacast/probe/1";
 
+/// Ajustes do QUIC para vídeo ao vivo (ver `congestion` para o porquê do controle próprio).
+pub fn transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .congestion_controller_factory(Arc::new(congestion::LiveConfig))
+        // Cada quadro é um stream e só libera a vaga quando confirmado: com ping alto são dezenas em voo.
+        .max_concurrent_uni_streams(512u32.into())
+        .build()
+}
+
 /// Cria o endpoint com descoberta pela DNS da n0 e relays públicos padrão.
 pub async fn bind(secret: SecretKey, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
-    let ep = Endpoint::builder(presets::N0).secret_key(secret).alpns(alpns).bind().await?;
+    let ep = Endpoint::builder(presets::N0).secret_key(secret).alpns(alpns).transport_config(transport_config()).bind().await?;
     Ok(ep)
 }
 
-/// Testes: `bind` e espera o endpoint ficar online (relay de casa conectado e endereço publicado na
-/// DNS da n0). Sem isso, conectar logo depois do `bind` dava "No addressing information available"
-/// em redes com mais latência até a n0 (publicar levava ~0,9 s).
+/// Testes: endpoints só em localhost, que se acham por uma lista em memória. Antes usavam a DNS da n0 e
+/// falhavam quando ela demorava a publicar o endereço ou quando não havia internet.
 #[cfg(test)]
 pub(crate) async fn bind_online(secret: SecretKey, alpns: Vec<Vec<u8>>) -> Endpoint {
-    let ep = bind(secret, alpns).await.expect("bind");
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(15), ep.online()).await;
+    use iroh::address_lookup::memory::MemoryLookup;
+    static KNOWN: std::sync::LazyLock<MemoryLookup> = std::sync::LazyLock::new(MemoryLookup::new);
+    let ep = Endpoint::builder(presets::Minimal)
+        .secret_key(secret)
+        .alpns(alpns)
+        .transport_config(transport_config())
+        .relay_mode(iroh::RelayMode::Disabled)
+        .address_lookup(KNOWN.clone())
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .expect("endereço")
+        .bind()
+        .await
+        .expect("bind");
+    KNOWN.add_endpoint_info(iroh::EndpointAddr::new(ep.id()).with_ip_addr(ep.bound_sockets()[0]));
     ep
 }
 

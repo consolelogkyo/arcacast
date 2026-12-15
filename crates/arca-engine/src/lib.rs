@@ -2,6 +2,8 @@
 #![cfg(windows)]
 
 pub mod host;
+#[cfg(test)]
+mod netsim;
 pub mod viewer;
 
 pub use host::{AudioSelection, HostConfig, HostPreviewSink, HostSession, EncoderMode, HostStats, VideoSettings};

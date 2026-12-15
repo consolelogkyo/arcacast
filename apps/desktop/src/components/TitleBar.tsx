@@ -1,5 +1,5 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Gear, Logo } from '../icons';
+import { Chat, Gear, Logo } from '../icons';
 import { isTauri } from '../mock';
 
 const win = () => getCurrentWindow();
@@ -8,10 +8,12 @@ const safe = (f: () => unknown) => () => { if (isTauri) void f(); };
 export function TitleBar({
   status,
   onSettings,
+  chats,
   onMockClose,
 }: {
   status?: React.ReactNode;
   onSettings?: () => void;
+  chats?: { open: boolean; unread: number; toggle: () => void };
   onMockClose?: () => void;
 }) {
   return (
@@ -21,6 +23,11 @@ export function TitleBar({
       </div>
       <div className="drag" data-tauri-drag-region onDoubleClick={safe(() => win().toggleMaximize())} />
       <div className="status">{status}</div>
+      {chats && (
+        <button className={`tb-icon tb-chat ${chats.open ? 'on' : ''}`} title="Conversas" aria-expanded={chats.open} onClick={chats.toggle}>
+          <Chat />{chats.unread > 0 && <span className="unread">{chats.unread > 9 ? '9+' : chats.unread}</span>}
+        </button>
+      )}
       {onSettings && <button className="tb-icon" title="Ajustes" onClick={onSettings}><Gear /></button>}
       <button className="winbtn" title="Minimizar" onClick={safe(() => win().minimize())}>
         <svg viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor" /></svg>

@@ -64,10 +64,9 @@ export class VideoPlayer {
   }
 
   async configure(v: NonNullable<StreamInfo['video']>) {
-    if (this.info && this.info.codec === v.codec && this.info.width === v.width && this.info.height === v.height) {
-      this.waitingKey = true;
-      return;
-    }
+    // Mesmo vídeo (ex.: só o áudio ou o título mudou): segue decodificando. Esperar um keyframe aqui
+    // congelava a imagem de todo mundo a cada troca de áudio. Perda de quadro quem trata é o backend.
+    if (this.info && this.info.codec === v.codec && this.info.width === v.width && this.info.height === v.height) return;
     const token = ++this.configSeq;
     if (this.info && this.info.codec !== v.codec) this.codecOverride = null;
     this.info = v;
@@ -145,7 +144,9 @@ export class VideoPlayer {
         try { this.decoder.configure(this.config); } catch (e) { this.recover(e); return; }
       }
     }
-    if (this.decoder.decodeQueueSize > 6 && !key) {
+    // Só desiste se o decodificador ficou mesmo para trás (~meio segundo). Com 6, uma rajada depois de
+    // uma oscilação da rede já congelava a imagem até o próximo keyframe.
+    if (this.decoder.decodeQueueSize > 30 && !key) {
       this.stats.dropped++;
       this.waitingKey = true;
       this.onNeedKeyframe();

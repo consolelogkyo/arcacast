@@ -19,10 +19,11 @@ const info: AppInfo = {
   profile: { nick: 'Kyo', color: '#FF5500' },
   version: '1.0.1',
 };
-const contacts: Contact[] = [
-  { id: '1', code: 'ARCA-1', nick: 'Babi', color: '#C792EA', online: true, live: 'Final do Brasileirão (+1 tela)', roomCode: 'ARCA-1', viewers: 5, streams: 2, direct: true },
+let contacts: Contact[] = [
+  { id: '1', code: 'ARCA-1', nick: 'Babi', color: '#C792EA', availability: 'online', online: true, live: 'Final do Brasileirão (+1 tela)', roomCode: 'ARCA-1', viewers: 5, streams: 2, direct: true },
   { id: '2', code: 'ARCA-2', nick: 'Rafa', color: '#6EA8FE', online: true, live: 'Final do Brasileirão (+1 tela)', roomCode: 'ARCA-1', viewers: 5, streams: 2, direct: true },
-  { id: '3', code: 'ARCA-3', nick: 'Duda', color: '#7EE0B5', online: true, live: null, roomCode: null, viewers: 0, streams: 0, direct: true },
+  { id: '3', code: 'ARCA-3', nick: 'Duda', color: '#7EE0B5', online: true, live: null, roomCode: null, viewers: 0, streams: 0, direct: true, availability: 'busy' },
+  { id: '8', code: 'ARCA-8', nick: 'Nando', color: '#E8E9EC', online: true, live: null, roomCode: null, viewers: 0, streams: 0, direct: true, availability: 'away' },
   { id: '4', code: 'ARCA-4', nick: 'Thiago', color: '#F2C94C', online: false, live: null, roomCode: null, viewers: 0, streams: 0, direct: false },
   { id: '5', code: 'ARCA-5', nick: 'Marina', color: '#7EE0B5', online: false, live: null, roomCode: null, viewers: 0, streams: 0, direct: false, awaiting: true },
   { id: '6', code: 'ARCA-6', nick: 'Leo', color: '#6EA8FE', online: false, live: null, roomCode: null, viewers: 0, streams: 0, direct: false, pending: true },
@@ -53,6 +54,7 @@ const apps = (): AudioApp[] => [
 ];
 let pending = [{ id: 'p1', name: 'Lu', color: '#FF7A90' }];
 let mockHosting = false;
+let mockAudio = ['Google Chrome'];
 
 const roomSnap = (): RoomStatus => ({
   roomId: info.id,
@@ -67,6 +69,7 @@ const roomSnap = (): RoomStatus => ({
     { id: info.id, code: info.code, name: 'Kyo', color: '#FF5500', isOwner: true, direct: true, rttMs: 0 },
     { id: '1', code: 'ARCA-1', name: 'Babi', color: '#C792EA', isOwner: false, direct: true, rttMs: 14 },
     { id: '2', code: 'ARCA-2', name: 'Rafa', color: '#6EA8FE', isOwner: false, direct: true, rttMs: 22 },
+    { id: '9', code: 'ARCA-9', name: 'Gabriel', color: '#F2C94C', isOwner: false, direct: true, rttMs: 31 },
   ],
   streams: [
     ...(mockHosting ? [{
@@ -87,7 +90,7 @@ const host = (): HostStatus | null => mockHosting ? ({
   kbps: 6800, targetKbps: 7000, effectiveKbps: 7000, abrActive: false,
   encodeMs: 4.8, keyframes: 3, economyActive: false, economyKbps: 0, mediumActive: false, mediumKbps: 0,
   error: null, errorKind: null, sourcePaused: false,
-  audio: [{ name: 'Google Chrome', peak: wave(3) }],
+  audio: mockAudio.map((name) => ({ name, peak: wave(3) })),
   members: [
     { id: '1', name: 'Babi', color: '#C792EA', via: null, quality: 'original', direct: true, rttMs: 14, kbps: 6750 },
     { id: '2', name: 'Rafa', color: '#6EA8FE', via: null, quality: 'original', direct: true, rttMs: 22, kbps: 6700 },
@@ -115,6 +118,17 @@ const CAMERA_PREVIEW = typeof location === 'undefined' ? null
     error: 'A câmera não ligou: outro app (Discord, Teams, navegador, app Câmera) pode estar usando ela. Feche o outro app; a transmissão tenta de novo sozinha.',
     errorKind: 'camera_busy' as const,
   } : null;
+// Pré-visualização da espera pelo caminho direto: ?sempath (abrindo) na URL.
+if (typeof location !== 'undefined' && location.search.includes('sempath')) Object.assign(viewer, { relayBlocked: true });
+let prefs = { availability: 'online', autoAwayMin: 10, overlay: { enabled: true, position: 'top', style: 'auto', opacity: 100, notifyPeople: true } };
+const chats: Record<string, { messages: { mine: boolean; text: string; at: number }[]; unread: number }> = {
+  '1': { unread: 2, messages: [
+    { mine: true, text: 'Vai abrir a live hoje?', at: Date.now() - 600000 },
+    { mine: false, text: 'Daqui a pouco!', at: Date.now() - 420000 },
+    { mine: false, text: 'Entra lá quando puder', at: Date.now() - 400000 },
+  ] },
+  '3': { unread: 0, messages: [{ mine: false, text: 'Entra aqui na transmissão! ARCA-zzr2kq7mzt3xb5nfy6wcuhe2jdpv7sl4gqo7rx3tkm5ab2nzc6dw', at: Date.now() - 200000 }] },
+};
 let closeAction = 'ask';
 let roomPassword: string | null = null;
 let autoUpdate = true;
@@ -163,6 +177,17 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
   switch (cmd) {
     case 'app_info': return info;
     case 'list_contacts': return contacts;
+    case 'remove_contact': contacts = contacts.filter((c) => c.id !== args.id); return null;
+    case 'add_contact': contacts = [...contacts, { id: '9', code: 'ARCA-9', nick: 'Gabriel', color: '#F2C94C', online: false, live: null, roomCode: null, viewers: 0, streams: 0, direct: false, awaiting: true }]; return null;
+    case 'get_prefs': return structuredClone(prefs);
+    case 'set_availability': prefs = { ...prefs, availability: String(args.availability) }; return null;
+    case 'set_overlay': prefs = { ...prefs, overlay: args.overlay as typeof prefs.overlay }; return null;
+    case 'set_auto_away': prefs = { ...prefs, autoAwayMin: Number(args.minutes) }; return null;
+    case 'list_chats': return structuredClone(chats);
+    case 'read_chat': if (chats[args.id as string]) chats[args.id as string].unread = 0; return null;
+    case 'clear_chat': delete chats[args.id as string]; return null;
+    case 'send_chat': (chats[args.id as string] ??= { messages: [], unread: 0 }).messages.push({ mine: true, text: String(args.text), at: Date.now() }); return null;
+    case 'update_host': mockAudio = (args.req as { audio: { name: string }[] }).audio.map((a) => a.name); return null;
     case 'list_friend_requests': return friendRequests;
     case 'respond_friend_request': friendRequests = friendRequests.filter((r) => r.id !== args.id); return null;
     case 'list_targets': return targets;

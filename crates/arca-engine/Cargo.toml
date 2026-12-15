@@ -15,6 +15,9 @@ arca-capture.workspace = true
 arca-codec.workspace = true
 arca-net.workspace = true
 
+[dev-dependencies]
+socket2 = "0.6"
+
 [dependencies.windows]
 workspace = true
 features = ["Win32_Graphics_Direct3D11"]

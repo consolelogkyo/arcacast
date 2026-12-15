@@ -248,9 +248,9 @@ async fn watch(host: String, profile: Option<String>, secs: u64, out: Option<Pat
         tokio::time::sleep(Duration::from_secs(1)).await;
         let s = session.stats();
         println!(
-            "{}{} rtt={:.1}ms {:.0}fps {}kbps | vídeo captura→chegada={:.1}ms | buffer áudio={:.0}ms perdas={} | repassando p/ {}",
+            "{}{} rtt={:.1}ms {:.0}fps {}kbps | vídeo captura→chegada={:.1}ms (+{:.0} ms de folga) | buffer áudio={:.0}ms perdas={} | repassando p/ {}",
             if s.via_relay { "VIA-ESPECTADOR " } else { "DO-HOST " },
-            if s.direct { "P2P" } else { "RELAY" }, s.rtt_ms, s.fps, s.kbps, s.video_latency_ms, s.audio_buffer_ms, s.audio_lost, s.relaying_to
+            if s.direct { "P2P" } else { "RELAY" }, s.rtt_ms, s.fps, s.kbps, s.video_latency_ms, s.smooth_ms, s.audio_buffer_ms, s.audio_lost, s.relaying_to
         );
         if s.fps > 0.0 {
             lat.push(s.video_latency_ms);

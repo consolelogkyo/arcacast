@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AppInfo, Contact, FriendRequest } from '../api';
+import type { AppInfo, Availability, Chat as ChatLog, Contact, FriendRequest } from '../api';
 import { AVATAR_ICONS, AvatarGlyph, formatAvatarToken, parseAvatarToken, type AvatarIconId } from '../avatars';
 import { Avatar } from '../components/bits';
-import { Broadcast, Copy, Pencil, Play, Sparkle, Trash, UserPlus, Users } from '../icons';
+import { StatusPicker, availabilityLabel } from '../components/Social';
+import { Broadcast, Chat, Copy, Pencil, Play, Refresh, Sparkle, Trash, UserPlus, Users } from '../icons';
 
 const COLORS = ['#FF5500', '#E8E9EC', '#6EA8FE', '#7EE0B5', '#F2C94C', '#C792EA', '#FF7A90'];
 
@@ -20,7 +21,11 @@ interface Props {
   onReturnRoom: () => void;
   onJoinRoom: (code: string) => void;
   onAddContact: (code: string, nick: string) => Promise<void>;
-  onRemoveContact: (id: string) => void;
+  onRemoveContact: (c: Contact) => void;
+  availability: Availability;
+  onAvailability: (a: Availability) => void;
+  chats: Record<string, ChatLog>;
+  onOpenChat: (id: string) => void;
   notify: (msg: string, error?: boolean) => void;
   version: string;
   notesUnseen: boolean;
@@ -29,7 +34,7 @@ interface Props {
 
 export function Hub({
   info, booted, contacts, requests, onRespondRequest, inRoom, live, onProfile, onStartStream, onCreateRoom, onReturnRoom, onJoinRoom, onAddContact, onRemoveContact, notify,
-  version, notesUnseen, onShowNotes,
+  version, notesUnseen, onShowNotes, availability, onAvailability, chats, onOpenChat,
 }: Props) {
   const [nick, setNick] = useState(info.profile.nick);
   const [editingAvatar, setEditingAvatar] = useState(false);
@@ -94,6 +99,8 @@ export function Hub({
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
             />
           </div>
+
+          <StatusPicker value={availability} onChange={onAvailability} />
 
           {editingAvatar && (
             <div className="avatar-drawer modal-anim">
@@ -229,6 +236,8 @@ export function Hub({
         <div className="contacts-list">
           {sorted.map((c, idx) => {
             const hasStream = c.streams > 0;
+            const unread = chats[c.id]?.unread ?? 0;
+            const status = c.availability ?? 'online';
             return (
               <div key={c.id} className="contact" style={{ animationDelay: `${Math.min(idx * 35, 250)}ms` }}>
                 <Avatar nick={c.nick} color={c.color} size={34} />
@@ -242,12 +251,12 @@ export function Hub({
                     )}
                   </div>
                   <div className="sub row">
-                    <span className={`dot ${c.live ? 'live' : c.online ? 'online' : 'offline'}`} />
+                    <span className={`dot ${c.live ? 'live' : c.online ? status : 'offline'}`} />
                     <span className="ellipsis">
                       {c.live
                         ? `${c.live}${c.viewers ? ` · ${c.viewers} na sala` : ''}`
                         : c.online
-                          ? `Online${c.direct ? ' · P2P' : ''}`
+                          ? `${availabilityLabel(status)}${c.direct ? ' · P2P' : ''}`
                           : c.awaiting
                             ? `Pedido entregue · aguardando ${c.nick} aceitar`
                             : c.pending
@@ -257,7 +266,15 @@ export function Hub({
                   </div>
                 </div>
                 <div className="actions">
-                  <button className="icon-btn" title="Remover contato" onClick={() => onRemoveContact(c.id)}><Trash /></button>
+                  <button className="icon-btn" title={`Remover ${c.nick} dos contatos`} onClick={() => onRemoveContact(c)}><Trash /></button>
+                  {(c.pending || c.awaiting) && (
+                    <button className="icon-btn" title="Pedir amizade de novo" onClick={() => void onAddContact(c.code, c.nick)}><Refresh /></button>
+                  )}
+                  {(c.online || unread > 0 || chats[c.id]) && (
+                    <button className={`icon-btn chat-btn ${unread ? 'has-unread' : ''}`} title={`Conversar com ${c.nick}`} onClick={() => onOpenChat(c.id)}>
+                      <Chat />{unread > 0 && <span className="unread">{unread > 9 ? '9+' : unread}</span>}
+                    </button>
+                  )}
                   {c.live && (
                     <button className="btn primary sm" onClick={() => onJoinRoom(c.roomCode ?? c.code)}>
                       <Play /> {hasStream ? 'Assistir' : 'Entrar'}

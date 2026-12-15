@@ -2,6 +2,41 @@
 
 Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz).
 
+## v1.2.0 (2026-12-15) — Imagem lisa em rede ruim, mensagens, status e troca ao vivo
+
+### Rede
+- **"Sem caminho direto neste repassador" não encerra mais a entrada:** a ponte espera 6,5 s pelo caminho direto (antes recusava cedo demais), o host oferece até 3 pontes e não repete a que falhou por 45 s, e quem não consegue por uma ponte volta para o host e continua tentando. Ponte não recusa mais quem acabou de entrar na sala.
+- **Explicação na tela:** "Abrindo caminho direto até Fulano…" com "Por que isso acontece?" em linguagem comum, e nova tentativa automática a cada 12 s.
+- **Controle de congestionamento próprio** no lugar do CUBIC: perda de Wi-Fi e ping alto não derrubam mais a velocidade.
+- **Relógio de reprodução:** a imagem ganha só o atraso que a conexão precisa (até 1,5 s) e para de tremer; o áudio acompanha sem cortes.
+- **ABR pela fila de envio, não pelo ping:** mede a banda real, desce direto para o que cabe, age em até 1 s e a 480p também reduz (até 350 kbps). Quem só está longe continua na original.
+- **Reconexão sem fechar a tela** quando a ponte sai ou o caminho cai.
+- Simulação (`netsim`, na tela do espectador, depois dos 6 s iniciais): ping de 245 ms com 1 % de perda, 58 fps na original, 3,0 % do tempo parado, maior pausa 0,23 s; Wi-Fi ruim, 60 fps, 1,1 %; 3 Mbps, 30 fps, 3,6 %; 1,2 Mbps, 29 fps, 0,5 % (ao entrar ainda há uma pausa de até ~2 s); queda para 3 Mbps no meio, 58 fps, 3,7 %. Não testado entre PCs com internet ruim de verdade.
+
+### Transmissão
+- **Trocar janela, tela, câmera, qualidade ou áudio sem parar:** botão "Trocar tela" na sala e "Escolher apps" para ligar/desligar o som de cada programa. Medido entre duas cópias do app no mesmo PC: áudio não interrompe o vídeo (maior intervalo 42 ms); trocar de janela dá uma pausa de ~0,24 s.
+- **Vigia da thread de vídeo:** se uma chamada do driver não voltar em 5 s, a transmissão recomeça sozinha.
+- **"Fulano entrou na sala" aparece uma vez só** (o evento era enviado duas vezes à janela principal, e de novo quando a pessoa começava a assistir).
+- **Quem assiste não congela** quando só o áudio do host muda.
+
+### Social
+- **Status** Online, Ausente, Ocupado e Offline (aparecer desconectado), com ausente automático.
+- **Adicionar alguém da sala** pelo ícone ao lado do nome.
+- **Painel de conversas** no balão da barra de título, em qualquer tela: todos os contatos com status, última mensagem e não lidas de um lado, a conversa do outro. "Chamar para a sala" manda um convite que vira botão "Entrar na sala".
+- **Pedido de amizade recusado pode ser refeito:** antes a pessoa ia para uma lista de ignorados para sempre e um pedido novo nunca mais aparecia. Agora cada pedido tem identificação: o recusado não volta sozinho, um novo volta (até 3 recusas). Botão "Pedir amizade de novo" nos pedidos sem resposta.
+- **Mensagens entre contatos:** direto entre os dois PCs, criptografadas, só na memória, texto puro, com limite de tamanho e de frequência.
+- **Apelido do contato fica salvo** depois da primeira conexão: antes, quem foi adicionado sem apelido aparecia como "Contato 1a2b3c" sempre que estava offline.
+- **Confirmação ao remover contato.** Remover corta a ligação na hora e apaga a conversa.
+- `PRESENCE_VERSION = 6`; protocolo de mídia e sala continua v5 (compatível com a 1.1.x, que não vê status nem mensagens).
+
+### Interface
+- **Ajustes refeitos** com páginas: Perfil e status, Aviso ao vivo, Assistir, Sons, Aplicativo, Ajuda e Sobre.
+- **Painel "Sua transmissão"** refeito: Modo, Qualidade e Áudio em três colunas iguais.
+- **Na sala,** adicionar, conversar e remover são ícones na linha da pessoa.
+- **Menu de status** não abre mais por trás do cartão "Transmitir tela"; seletores com a seta afastada da borda; Ajustes maior, acompanhando a janela.
+- **Aviso "ao vivo" personalizável:** 6 posições, 4 aparências, transparência e avisos de quem entrou.
+- **Aviso de 720p/480p** pequeno, some em 6 s, não repete antes de 5 min e pode ser desligado.
+
 ## v1.1.1 (2026-12-02) — Redimensionar sem queda, ABR sem rebaixar à toa e aviso da câmera
 
 ### Transmissão que não trava ao redimensionar a janela

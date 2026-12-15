@@ -21,7 +21,18 @@ export interface Contact {
   pending?: boolean;
   /** O amigo está online e recebeu o pedido, mas ainda não aceitou. */
   awaiting?: boolean;
+  /** Status escolhido pelo amigo; vazio = offline ou versão antiga, sem status nem mensagens. */
+  availability?: Availability | null;
 }
+export type Availability = 'online' | 'away' | 'busy' | 'offline';
+export interface ChatMsg { mine: boolean; text: string; at: number }
+export interface Chat { messages: ChatMsg[]; unread: number }
+export type OverlayPos = 'top-left' | 'top' | 'top-right' | 'bottom-left' | 'bottom' | 'bottom-right';
+export type OverlayStyle = 'auto' | 'full' | 'compact' | 'dot';
+export interface OverlayCfg {
+  enabled: boolean; position: OverlayPos; style: OverlayStyle; opacity: number; notifyPeople: boolean;
+}
+export interface Prefs { availability: Availability; autoAwayMin: number; overlay: OverlayCfg }
 export interface FriendRequest { id: string; code: string; nick: string; color: string }
 export interface RoomMember {
   id: string; name: string; color: string; via: string | null; quality: Quality; direct: boolean; rttMs: number;
@@ -73,6 +84,10 @@ export interface ViewerStatus {
   quality: Quality;
   /** O host rebaixou este espectador (720p ou 480p) automaticamente (ABR). */
   autoLayer?: boolean;
+  /** Atraso que a reprodução está usando para a imagem sair lisa. */
+  smoothMs?: number;
+  /** Trocando de caminho: a ponte caiu ou o caminho direto ainda não abriu. */
+  reconnecting?: boolean;
 }
 export interface StreamInfo {
   type: 'info'; title: string;
@@ -146,6 +161,14 @@ export const api = {
   removeContact: (id: string) => invoke<void>('remove_contact', { id }),
   listFriendRequests: () => invoke<FriendRequest[]>('list_friend_requests'),
   respondFriendRequest: (id: string, accept: boolean) => invoke<void>('respond_friend_request', { id, accept }),
+  getPrefs: () => invoke<Prefs>('get_prefs'),
+  setAvailability: (availability: Availability) => invoke<void>('set_availability', { availability }),
+  setAutoAway: (minutes: number) => invoke<void>('set_auto_away', { minutes }),
+  setOverlay: (overlay: OverlayCfg) => invoke<void>('set_overlay', { overlay }),
+  listChats: () => invoke<Record<string, Chat>>('list_chats'),
+  sendChat: (id: string, text: string) => invoke<void>('send_chat', { id, text }),
+  readChat: (id: string) => invoke<void>('read_chat', { id }),
+  clearChat: (id: string) => invoke<void>('clear_chat', { id }),
   showMain: () => invoke<void>('show_main'),
   getCloseAction: () => invoke<CloseAction>('get_close_action'),
   setCloseAction: (action: CloseAction) => invoke<void>('set_close_action', { action }),

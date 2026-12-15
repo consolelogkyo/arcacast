@@ -55,6 +55,8 @@ pub struct AppState {
     pub room_locked: AtomicBool,
     /// Pedidos de amizade recebidos nesta sessão (quem nos adicionou e ainda não está nos contatos).
     pub friend_requests: Mutex<Vec<FriendRequestEvent>>,
+    /// Conversas com contatos (EndpointId em hex). Só na memória.
+    pub chats: Mutex<HashMap<String, crate::social::Chat>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -75,6 +77,9 @@ pub struct FriendRequestEvent {
     pub code: String,
     pub nick: String,
     pub color: String,
+    /// Identificação do pedido (ver `Store::admits_request`).
+    #[serde(skip)]
+    pub request: Option<u64>,
 }
 
 impl AppState {
@@ -85,6 +90,8 @@ impl AppState {
         let profile = PeerProfile { nick: store.profile.nick.clone(), color: store.profile.color.clone() };
         let (presence, mut events) = Presence::new(ep.clone(), profile);
         let contact_ids: Vec<EndpointId> = store.contacts.iter().filter_map(|c| c.id.parse().ok()).collect();
+        presence.set_availability(store.availability);
+        presence.set_requests(store.contacts.iter().filter_map(|c| Some((c.id.parse().ok()?, c.request))));
         presence.set_contacts(contact_ids.clone());
 
         let (media, mut host_events) = MediaHost::new(ep.id(), true);
@@ -99,12 +106,26 @@ impl AppState {
             while let Some(ev) = events.recv().await {
                 match ev {
                     PresenceEvent::Changed { id, state } => {
-                        if let (true, Some(st)) = (state.online, app2.try_state::<AppState>()) {
-                            // Primeira conexão completa: o pedido de amizade foi aceito.
+                        // Com ping alto, uma recusa passa um instante por "conectado": só vale depois que a
+                        // pessoa manda o status dela.
+                        let mutual = state.connected && (state.online || state.availability.is_some());
+                        if let (true, Some(st)) = (mutual, app2.try_state::<AppState>()) {
                             let mut store = st.store.lock().unwrap();
                             let key = id.to_string();
-                            if let Some(c) = store.contacts.iter_mut().find(|c| c.id == key && !c.confirmed) {
-                                c.confirmed = true;
+                            let mut changed = false;
+                            if let Some(c) = store.contacts.iter_mut().find(|c| c.id == key) {
+                                // Primeira conexão completa: o pedido de amizade foi aceito.
+                                changed |= !std::mem::replace(&mut c.confirmed, true);
+                                // Guarda o apelido e a cor da pessoa: sem isso, offline ela voltava a ser "Contato 1a2b3c".
+                                if let Some(p) = state.profile.as_ref().filter(|p| !p.nick.trim().is_empty()) {
+                                    if c.nick != p.nick || c.color != p.color {
+                                        c.nick = p.nick.clone();
+                                        c.color = p.color.clone();
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if changed {
                                 let _ = store.save();
                             }
                         }
@@ -128,22 +149,30 @@ impl AppState {
                             },
                         );
                     }
-                    PresenceEvent::Unknown { id, profile } => {
+                    PresenceEvent::Chat { id, text } => crate::social::on_message(&app2, id, text),
+                    PresenceEvent::Unknown { id, profile, request } => {
                         // Ainda iniciando: quem nos adicionou redisca em alguns segundos.
                         let Some(st) = app2.try_state::<AppState>() else { continue };
                         let key = id.to_string();
-                        let known = {
-                            let store = st.store.lock().unwrap();
-                            store.ignored.contains(&key) || store.contacts.iter().any(|c| c.id == key)
-                        };
-                        if known {
-                            continue;
+                        {
+                            let mut store = st.store.lock().unwrap();
+                            if store.contacts.iter().any(|c| c.id == key) {
+                                continue;
+                            }
+                            let (show, changed) = store.admits_request(&key, request);
+                            if changed {
+                                let _ = store.save();
+                            }
+                            if !show {
+                                continue;
+                            }
                         }
                         let req = FriendRequestEvent {
                             id: key.clone(),
                             code: crate::code::encode(&id),
                             nick: profile.nick,
                             color: profile.color,
+                            request,
                         };
                         // Quem nos adicionou redisca a cada ~20 s: só avisa a UI na primeira vez.
                         let is_new = {
@@ -167,6 +196,7 @@ impl AppState {
             }
         });
 
+        // `emit` já chega a todas as janelas, inclusive a do aviso "ao vivo": não repita com `emit_to`.
         // 2. Eventos da nossa transmissão local (incluindo fallback automático para H.264!).
         let app3 = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -185,20 +215,20 @@ impl AppState {
                             );
                         }
                     }
+                    // Na nossa própria sala quem avisa é a sala (logo abaixo): entrar e assistir não são dois avisos.
+                    HostEvent::ViewerJoined { .. } if app3.state::<AppState>().room_host.is_open() => {}
                     HostEvent::ViewerJoined { name, .. } => {
                         let p = serde_json::json!({"type": "joined", "name": name});
-                        let _ = app3.emit("room", p.clone());
-                        let _ = app3.emit_to(crate::overlay::LABEL, "room", p);
+                        let _ = app3.emit("room", p);
                     }
+                    HostEvent::ViewerLeft { .. } if app3.state::<AppState>().room_host.is_open() => {}
                     HostEvent::ViewerLeft { name, .. } => {
                         let p = serde_json::json!({"type": "left", "name": name});
-                        let _ = app3.emit("room", p.clone());
-                        let _ = app3.emit_to(crate::overlay::LABEL, "room", p);
+                        let _ = app3.emit("room", p);
                     }
                     HostEvent::JoinRequest(r) => {
                         let p = serde_json::json!({"type": "request", "name": r.name});
-                        let _ = app3.emit("room", p.clone());
-                        let _ = app3.emit_to(crate::overlay::LABEL, "room", p);
+                        let _ = app3.emit("room", p);
                         crate::tray::set_pending(&app3, Some(&r.name));
                     }
                     HostEvent::JoinResolved { .. } => {
@@ -227,18 +257,15 @@ impl AppState {
                     }
                     RoomHostEvent::MemberJoined { name, .. } => {
                         let p = serde_json::json!({"type": "joined", "name": name});
-                        let _ = app4.emit("room", p.clone());
-                        let _ = app4.emit_to(crate::overlay::LABEL, "room", p);
+                        let _ = app4.emit("room", p);
                     }
                     RoomHostEvent::MemberLeft { name, .. } => {
                         let p = serde_json::json!({"type": "left", "name": name});
-                        let _ = app4.emit("room", p.clone());
-                        let _ = app4.emit_to(crate::overlay::LABEL, "room", p);
+                        let _ = app4.emit("room", p);
                     }
                     RoomHostEvent::JoinRequest(r) => {
                         let p = serde_json::json!({"type": "request", "name": r.name});
-                        let _ = app4.emit("room", p.clone());
-                        let _ = app4.emit_to(crate::overlay::LABEL, "room", p);
+                        let _ = app4.emit("room", p);
                         let _ = app4.emit("room-updated", ());
                         crate::tray::set_pending(&app4, Some(&r.name));
                     }
@@ -268,6 +295,7 @@ impl AppState {
             thumb_gpu: Mutex::new(None),
             icons: Mutex::new(HashMap::new()),
             friend_requests: Mutex::new(Vec::new()),
+            chats: Mutex::default(),
             room_locked: AtomicBool::new(false),
         })
     }
@@ -371,7 +399,12 @@ pub fn spawn_background(app: AppHandle) {
             state.viewers.lock().unwrap().retain(|_, e| !e.session.is_finished());
 
             // Calcula nosso PeerStatus visível para os contatos!
-            let status = if let Some(snap) = state.room_snap.lock().unwrap().clone() {
+            let availability = crate::social::effective(&state);
+            state.presence.set_availability(availability);
+            let status = if availability == arca_proto::Availability::Offline {
+                // Quem quer aparecer offline também não anuncia a sala em que está.
+                PeerStatus::Online
+            } else if let Some(snap) = state.room_snap.lock().unwrap().clone() {
                 let streams = snap.streams.len() as u8;
                 let title = if let Some(first) = snap.streams.first() {
                     if snap.streams.len() > 1 {

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use arca_capture::audio::{AudioPlayer, SourceBuffer};
 use arca_codec::audio::AudioDecoder;
-use arca_net::media::{now_us, JoinOptions, MediaEvent, MediaHost, MediaViewer, VideoPacket};
+use arca_net::media::{is_final_reason, now_us, JoinOptions, MediaEvent, MediaHost, MediaViewer, VideoPacket};
+use arca_net::playout::Playout;
 use arca_proto::{Codec, Control, Member, VideoHeader, LAYER_ORIGINAL};
 use bytes::Bytes;
 use iroh::{Endpoint, EndpointId};
@@ -34,6 +35,10 @@ pub struct ViewerStats {
     pub kbps: u32,
     pub video_latency_ms: f32,
     pub audio_latency_ms: f32,
+    /// Atraso extra que a reprodução está usando para a imagem sair lisa.
+    pub smooth_ms: f32,
+    /// Trocando de caminho (a ponte caiu ou o caminho direto ainda não abriu).
+    pub reconnecting: bool,
     pub audio_buffer_ms: f32,
     pub audio_lost: u64,
     pub audio_recovered: u64,
@@ -44,6 +49,58 @@ pub struct ViewerStats {
     pub layer: u8,
     /// O host rebaixou este espectador (720p ou 480p) automaticamente: a conexão não aguentava.
     pub auto_layer: bool,
+}
+
+/// Vai para a thread que entrega os quadros no ritmo certo.
+enum Show {
+    Info(Control),
+    Roster(Vec<Member>),
+    Frame(i64, VideoHeader, Bytes),
+    Ended(String),
+}
+
+/// Entrega cada quadro na hora marcada pelo `Playout`. Thread própria porque os temporizadores do tokio
+/// no Windows têm ~15 ms de precisão, o que sozinho já faria um vídeo de 60 fps tremer.
+fn presenter(mut sink: impl VideoSink, rx: std::sync::mpsc::Receiver<Show>) {
+    while let Ok(item) = rx.recv() {
+        match item {
+            Show::Info(i) => sink.info(&i),
+            Show::Roster(m) => sink.roster(&m),
+            Show::Frame(due, header, data) => {
+                let wait = due - now_us();
+                if wait > 500 {
+                    std::thread::sleep(Duration::from_micros(wait.min(2_000_000) as u64));
+                }
+                sink.frame(&header, &data);
+            }
+            Show::Ended(r) => {
+                sink.ended(&r);
+                return;
+            }
+        }
+    }
+}
+
+/// Reconecta sem fechar a sessão: tenta as pontes oferecidas e quem transmite, com espera crescente.
+async fn reconnect(
+    ep: &Endpoint,
+    host: EndpointId,
+    candidates: Vec<EndpointId>,
+    join: JoinOptions,
+) -> Result<(MediaViewer, tokio::sync::mpsc::Receiver<MediaEvent>, EndpointId)> {
+    let mut hint = candidates;
+    let mut wait = Duration::from_millis(500);
+    let mut tries = 0;
+    loop {
+        match MediaViewer::connect(ep, host, std::mem::take(&mut hint), join.clone(), &mut || {}).await {
+            Ok(v) => return Ok(v),
+            Err(e) if tries >= 4 || is_final_reason(&format!("{e:#}")) => return Err(e),
+            Err(e) => tracing::info!("reconexão falhou ({e:#}); tentando de novo"),
+        }
+        tries += 1;
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(4));
+    }
 }
 
 pub struct ViewerSession {
@@ -121,6 +178,9 @@ impl ViewerSession {
             ep.clone(),
         );
 
+        let (show, show_rx) = std::sync::mpsc::channel::<Show>();
+        std::thread::Builder::new().name("arca-playout".into()).spawn(move || presenter(sink, show_rx))?;
+
         let task = tokio::spawn(async move {
             let mut decoder = match AudioDecoder::new() {
                 Ok(d) => d,
@@ -130,9 +190,9 @@ impl ViewerSession {
                 }
             };
             let mut window = Instant::now();
-            let (mut frames, mut bytes, mut lat_sum, mut lat_n, mut alat_sum, mut alat_n, mut late_frames) =
-                (0u32, 0u64, 0f64, 0u32, 0f64, 0u32, 0u32);
-            let mut min_offset_ms: Option<f64> = None;
+            let (mut frames, mut bytes, mut lat_sum, mut lat_n, mut alat_sum, mut alat_n) = (0u32, 0u64, 0f64, 0u32, 0f64, 0u32);
+            let mut clock = Playout::default();
+            let mut audio_clock = Playout::default();
             let mut report = tokio::time::interval(Duration::from_secs(1));
             let mut relay_tick = tokio::time::interval(Duration::from_millis(200));
 
@@ -143,30 +203,31 @@ impl ViewerSession {
                         match ev {
                             MediaEvent::Info(info) => {
                                 if let Some(r) = &relay { r.set_info(0, info.clone()); }
-                                sink.info(&info);
+                                let _ = show.send(Show::Info(info.clone()));
                                 stats2.lock().unwrap().info = Some(info);
                             }
                             MediaEvent::Roster(roster) => {
-                                if let Control::Roster { members, .. } = &roster { sink.roster(members); }
+                                if let Control::Roster { members, .. } = &roster { let _ = show.send(Show::Roster(members.clone())); }
                                 if let Some(r) = &relay { r.set_upstream_roster(roster); }
                             }
                             MediaEvent::Redirect(candidates) => {
                                 // Redirecionamento dinâmico (ex.: ponte P2P anti-CGNAT entrou na sala): migra sem fechar a sessão!
                                 let mut cur_join = join.clone();
                                 cur_join.layer = layer2.load(Ordering::Relaxed);
-                                let mut noop = || {};
-                                match MediaViewer::connect(&ep2, host, candidates, cur_join, &mut noop).await {
+                                stats2.lock().unwrap().reconnecting = true;
+                                let next = reconnect(&ep2, host, candidates, cur_join).await;
+                                stats2.lock().unwrap().reconnecting = false;
+                                match next {
                                     Ok((new_v, new_rx, new_up)) => {
                                         let old = std::mem::replace(&mut *holder2.lock().unwrap(), Arc::new(new_v));
                                         old.close();
                                         rx = new_rx;
                                         via2.store(new_up != host, Ordering::Release);
-                                        min_offset_ms = None;
                                         continue;
                                     }
                                     Err(e) => {
                                         let reason = format!("{e:#}");
-                                        sink.ended(&reason);
+                                        let _ = show.send(Show::Ended(reason.clone()));
                                         let mut s = stats2.lock().unwrap();
                                         s.ended = Some(reason);
                                         s.connected = false;
@@ -180,23 +241,22 @@ impl ViewerSession {
                                 let off_ms = (now_us() - header.pts_us) as f64 / 1000.0;
                                 lat_sum += off_ms;
                                 lat_n += 1;
-                                let base = min_offset_ms.get_or_insert(off_ms);
-                                if off_ms < *base {
-                                    *base = off_ms;
-                                } else if off_ms - *base > 110.0 {
-                                    late_frames += 1;
-                                }
+                                // Quem recebe por nós tem o próprio atraso de reprodução: repassa já.
                                 if let Some(r) = &relay {
                                     if r.viewer_count() > 0 && header.layer == 0 {
                                         r.send_video(&VideoPacket::new(header, &data));
                                     }
                                 }
-                                sink.frame(&header, &data);
+                                let due = clock.arrive(now_us(), header.pts_us);
+                                let _ = show.send(Show::Frame(due, header, data));
                             }
                             MediaEvent::Audio { header, data } => {
                                 bytes += data.len() as u64;
                                 alat_sum += (now_us() - header.pts_us) as f64 / 1000.0;
                                 alat_n += 1;
+                                audio_clock.arrive(now_us(), header.pts_us);
+                                let delay = clock.delay().max(audio_clock.delay()) + Duration::from_millis(40);
+                                playback2.set_delay(delay);
                                 if let Some(r) = &relay { r.send_audio(header, &data); }
                                 let _ = decoder.push(header.seq, &data, |pcm| playback2.push(pcm));
                             }
@@ -205,9 +265,34 @@ impl ViewerSession {
                                 auto2.store(auto && layer != LAYER_ORIGINAL, Ordering::Release);
                                 tracing::info!("host trocou nossa camada para {layer} (auto={auto})");
                             }
+                            // A ponte saiu ou caiu: volta para quem transmite sem fechar a tela.
+                            MediaEvent::Ended(reason) if via2.load(Ordering::Acquire) && !is_final_reason(&reason) => {
+                                tracing::info!("ponte encerrou ({reason}); voltando para quem transmite");
+                                let mut cur_join = join.clone();
+                                cur_join.layer = layer2.load(Ordering::Relaxed);
+                                stats2.lock().unwrap().reconnecting = true;
+                                let next = reconnect(&ep2, host, Vec::new(), cur_join).await;
+                                stats2.lock().unwrap().reconnecting = false;
+                                match next {
+                                    Ok((new_v, new_rx, new_up)) => {
+                                        *holder2.lock().unwrap() = Arc::new(new_v);
+                                        rx = new_rx;
+                                        via2.store(new_up != host, Ordering::Release);
+                                    }
+                                    Err(e) => {
+                                        let reason = format!("{e:#}");
+                                        if let Some(r) = &relay { r.end("repassador saiu"); }
+                                        let _ = show.send(Show::Ended(reason.clone()));
+                                        let mut s = stats2.lock().unwrap();
+                                        s.ended = Some(reason);
+                                        s.connected = false;
+                                        break;
+                                    }
+                                }
+                            }
                             MediaEvent::Ended(reason) => {
                                 if let Some(r) = &relay { r.end("repassador saiu"); }
-                                sink.ended(&reason);
+                                let _ = show.send(Show::Ended(reason.clone()));
                                 let mut s = stats2.lock().unwrap();
                                 s.ended = Some(reason);
                                 s.connected = false;
@@ -230,6 +315,8 @@ impl ViewerSession {
                         s.kbps = (bytes as f64 * 8.0 / el / 1000.0) as u32;
                         if lat_n > 0 { s.video_latency_ms = (lat_sum / lat_n as f64) as f32; }
                         if alat_n > 0 { s.audio_latency_ms = (alat_sum / alat_n as f64) as f32; }
+                        s.smooth_ms = clock.delay().as_secs_f32() * 1000.0;
+                        let late_frames = clock.take_late();
                         s.audio_buffer_ms = playback2.buffered() as f32 / 96.0;
                         s.audio_lost = decoder.stats.concealed_plc + decoder.stats.recovered_fec;
                         s.audio_recovered = decoder.stats.recovered_fec;
@@ -252,7 +339,7 @@ impl ViewerSession {
                         }
                         drop(s);
                         window = Instant::now();
-                        (frames, bytes, lat_sum, lat_n, alat_sum, alat_n, late_frames) = (0, 0, 0.0, 0, 0.0, 0, 0);
+                        (frames, bytes, lat_sum, lat_n, alat_sum, alat_n) = (0, 0, 0.0, 0, 0.0, 0);
                     }
                 }
             }

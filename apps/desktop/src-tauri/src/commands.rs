@@ -630,7 +630,14 @@ pub async fn start_host(app: AppHandle, state: State<'_, AppState>, req: HostReq
 
 #[tauri::command]
 pub async fn update_host(state: State<'_, AppState>, req: HostReq) -> CmdResult<()> {
-    let target = find_target(&req.target_id)?;
+    // A fonte atual vale mesmo que não apareça mais na lista (janela minimizada ou fechada): quem só quer
+    // mudar o áudio não pode ser barrado por ela.
+    let current = state.host_target.lock().unwrap().clone();
+    let same_source = current.as_ref().is_some_and(|t| target_id(t) == req.target_id);
+    let target = match current {
+        Some(t) if same_source => t,
+        _ => find_target(&req.target_id)?,
+    };
     let title = friendly_title(&target);
     let pol = policy_of(&req.policy);
     state.media.set_policy(pol);
@@ -644,23 +651,17 @@ pub async fn update_host(state: State<'_, AppState>, req: HostReq) -> CmdResult<
     {
         let guard = state.host.lock().unwrap();
         let h = guard.as_ref().ok_or("não está transmitindo")?;
-        h.reconfigure_video(video, title.clone());
-    }
-    let audio_changed = {
-        let guard = state.host.lock().unwrap();
-        let h = guard.as_ref().ok_or("não está transmitindo")?;
-        let current: Vec<String> = h.stats().audio_peaks.into_iter().map(|(n, _)| n).collect();
-        let wanted: Vec<String> = audio.iter().map(|a| a.name.clone()).collect();
-        current != wanted
-    };
-    if audio_changed {
-        let guard = state.host.lock().unwrap();
-        if let Some(h) = guard.as_ref() {
-            h.set_audio(audio).map_err(|e| format!("{e:#}"))?;
-        }
-    } else if let Some(h) = state.host.lock().unwrap().as_ref() {
-        for a in &req.audio {
-            h.set_gain(&a.name, a.gain);
+        // Primeiro o áudio: se um app fechou no meio do caminho, avisa antes de mexer no vídeo.
+        h.set_audio(audio).map_err(|e| format!("{e:#}"))?;
+        // Reabrir a captura pisca a imagem de quem assiste: só quando algo do vídeo mudou.
+        let now = h.video_settings();
+        let video_changed = !same_source
+            || (now.codec, now.max_height, now.fps, now.show_cursor) != (video.codec, video.max_height, video.fps, video.show_cursor)
+            || h.stats().error.is_some();
+        if video_changed {
+            h.reconfigure_video(video, title.clone());
+        } else if now.bitrate_kbps != video.bitrate_kbps {
+            h.set_bitrate(video.bitrate_kbps);
         }
     }
     *state.host_title.lock().unwrap() = title;
@@ -1000,7 +1001,7 @@ pub fn viewer_status(state: State<'_, AppState>, code: Option<String>) -> Option
         "rttMs": s.rtt_ms, "fps": s.fps, "kbps": s.kbps,
         "videoLatencyMs": s.video_latency_ms, "audioBufferMs": s.audio_buffer_ms,
         "viaRelay": s.via_relay, "relayingTo": s.relaying_to, "quality": layer_quality(s.layer),
-        "autoLayer": s.auto_layer,
+        "autoLayer": s.auto_layer, "smoothMs": s.smooth_ms, "reconnecting": s.reconnecting,
         "audioLost": s.audio_lost, "audioRecovered": s.audio_recovered, "ended": s.ended,
     }))
 }
@@ -1053,6 +1054,8 @@ pub struct ContactDto {
     pending: bool,
     /// O outro está online e recebeu nosso pedido, mas ainda não aceitou.
     awaiting: bool,
+    /// Status escolhido pelo amigo; vazio = offline ou versão antiga, sem status nem mensagens.
+    availability: Option<arca_proto::Availability>,
     live: Option<String>,
     room_code: Option<String>,
     viewers: u32,
@@ -1088,6 +1091,7 @@ pub fn list_contacts(state: State<'_, AppState>) -> Vec<ContactDto> {
                 online: p.online,
                 pending: !c.confirmed && !p.online,
                 awaiting: p.awaiting && !p.online,
+                availability: p.availability.filter(|_| p.online),
                 live,
                 room_code,
                 viewers,
@@ -1111,8 +1115,16 @@ pub fn add_contact(state: State<'_, AppState>, code: String, nick: Option<String
     if id == state.ep.id() {
         return Err("esse é o seu próprio código".into());
     }
+    // Cada vez que a pessoa é adicionada é um pedido novo: se ela já recusou um, este volta a aparecer.
+    let request = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
+    let connected = state.presence.snapshot().get(&id).is_some_and(|p| p.connected);
     let mut store = state.store.lock().unwrap();
-    if !store.contacts.iter().any(|c| c.id == id.to_string()) {
+    if let Some(c) = store.contacts.iter_mut().find(|c| c.id == id.to_string()) {
+        if connected {
+            return Err(format!("{} já é seu contato", c.nick));
+        }
+        c.request = request;
+    } else {
         // Se essa pessoa já tinha nos mandado um pedido, adicionar de volta é aceitar.
         let req = state.friend_requests.lock().unwrap().iter().find(|r| r.id == id.to_string()).cloned();
         let nick = nick.filter(|n| !n.trim().is_empty());
@@ -1123,12 +1135,14 @@ pub fn add_contact(state: State<'_, AppState>, code: String, nick: Option<String
                 .unwrap_or_else(|| format!("Contato {}", &id.to_string()[..6])),
             color: req.as_ref().map(|r| r.color.clone()).unwrap_or_else(|| "#8A8F98".into()),
             confirmed: false,
+            request,
         });
     }
-    store.ignored.retain(|x| *x != id.to_string());
+    store.forgive(&id.to_string());
     store.save().map_err(err)?;
     state.friend_requests.lock().unwrap().retain(|r| r.id != id.to_string());
     sync_contacts(&state, &store);
+    state.presence.request_contact(id, request);
     Ok(())
 }
 
@@ -1158,7 +1172,7 @@ pub async fn diagnostics(state: State<'_, AppState>, ui: Option<String>) -> CmdR
         .map(|(id, e)| {
             let s = e.session.stats();
             format!(
-                "assistindo {}: {} · rtt {:.0} ms · {:.0} fps · {} kbps · camada {} · direto={} · áudio perdido {}",
+                "assistindo {}: {} · rtt {:.0} ms · {:.0} fps · {} kbps · camada {} · direto={} · folga {:.0} ms · áudio perdido {}",
                 id.fmt_short(),
                 if s.connected { "conectado" } else { "desconectado" },
                 s.rtt_ms,
@@ -1166,6 +1180,7 @@ pub async fn diagnostics(state: State<'_, AppState>, ui: Option<String>) -> CmdR
                 s.kbps,
                 layer_quality(s.layer),
                 s.direct,
+                s.smooth_ms,
                 s.audio_lost
             )
         })
@@ -1268,7 +1283,8 @@ pub fn list_friend_requests(state: State<'_, AppState>) -> Vec<crate::state::Fri
     state.friend_requests.lock().unwrap().clone()
 }
 
-/// Aceitar = adicionar de volta (os dois passam a se ver). Recusar = não perguntar de novo.
+/// Aceitar = adicionar de volta (os dois passam a se ver). Recusar = este pedido não volta; se a pessoa
+/// pedir de novo, volta.
 #[tauri::command]
 pub fn respond_friend_request(state: State<'_, AppState>, id: String, accept: bool) -> CmdResult<()> {
     let req = state.friend_requests.lock().unwrap().iter().find(|r| r.id == id).cloned();
@@ -1278,17 +1294,18 @@ pub fn respond_friend_request(state: State<'_, AppState>, id: String, accept: bo
     }
     state.friend_requests.lock().unwrap().retain(|r| r.id != id);
     let mut store = state.store.lock().unwrap();
-    if !store.ignored.contains(&id) {
-        store.ignored.push(id);
-        store.save().map_err(err)?;
-    }
-    Ok(())
+    store.refuse(&id, req.and_then(|r| r.request), true);
+    store.save().map_err(err)
 }
 
 #[tauri::command]
 pub fn remove_contact(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let last = id.parse::<EndpointId>().ok().and_then(|id| state.presence.snapshot().get(&id)?.request);
     let mut store = state.store.lock().unwrap();
     store.contacts.retain(|c| c.id != id);
+    // O ArcaCast da pessoa continua nos procurando: sem isto ela voltaria na hora como pedido de amizade.
+    store.refuse(&id, last, false);
+    state.chats.lock().unwrap().remove(&id);
     store.save().map_err(err)?;
     sync_contacts(&state, &store);
     Ok(())

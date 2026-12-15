@@ -3,17 +3,20 @@ import { getCurrentWindow, LogicalSize, PhysicalPosition, PhysicalSize } from '@
 import { listen } from '@tauri-apps/api/event';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import {
-  api, calcStreamParams, Channel, resIdForHeight, type AppInfo, type ContentMode, type HostReq, type HostStatus,
+  api, calcStreamParams, Channel, CONTENT_MODES, resIdForHeight, type AppInfo, type Contact, type ContentMode, type HostReq, type HostStatus,
   type Policy, type Quality, type ResId, type RoomStatus, type RoomStream, type StreamEvent, type StreamInfo, type ViewerStatus,
 } from '../api';
 import { VideoPlayer } from '../player';
-import { Avatar, ContentModePicker, Meter, ResolutionPicker, fmtDuration } from '../components/bits';
+import { Avatar, Meter, ResolutionPicker, fmtDuration } from '../components/bits';
 import {
   Broadcast, Check, Copy, Eye, EyeOff, Fullscreen, Gauge, Grid, LogOut, Move, Mute, Pip, Play, PopOut, Sliders, StopScreen, Users, Volume, X,
 } from '../icons';
 import { dragWindow, pipLabel } from '../windowDrag';
 import { PasswordField } from '../components/Modals';
-import { Lock } from '../icons';
+import { AudioPicker } from '../components/AudioPicker';
+import { PathHelp } from '../components/PathHelp';
+import { qualityNoticeOn } from '../components/Settings';
+import { Chat, Clock, Lock, Monitor, UserPlus } from '../icons';
 import { sfx } from '../sfx';
 import { isTauri } from '../mock';
 
@@ -26,12 +29,17 @@ const QUALITY_OPTIONS: { q: Quality; title: string; desc: string }[] = [
 ];
 const win = () => getCurrentWindow();
 const RETRYABLE = /repassador|replaced|timed out|reset|timeout/i;
+/** Os dois PCs não conseguiram se ligar direto (não é falta de velocidade). */
+const NO_PATH = /sem caminho/i;
+const NO_PATH_RETRY_MS = 12000;
+const NOTICE_MS = 6000;
 
 function friendlyReason(reason: string): string {
   const r = reason.toLowerCase();
   if (r.includes('removido')) return 'Você foi removido da sala.';
   if (r.includes('recusou')) return 'A sua entrada foi recusada.';
   if (r.includes('nao esta transmitindo') || r.includes('nao esta aberta')) return 'Transmissão encerrada.';
+  if (NO_PATH.test(r)) return 'Ainda não deu para ligar o seu PC direto no dele.';
   if (r.includes('versao') || r.includes('alpn')) return 'Versões diferentes do ArcaCast. Atualizem os aplicativos.';
   if (r.includes('encerrada') || r === 'bye' || r === '') return 'A transmissão terminou.';
   return reason.charAt(0).toUpperCase() + reason.slice(1);
@@ -71,6 +79,8 @@ export function RemoteStreamTile({
   const [quality, setQuality] = useState<Quality>(() => (localStorage.getItem('arca.quality') as Quality) || 'original');
   const [qualityMenu, setQualityMenu] = useState(false);
   const [reconnectTick, setReconnectTick] = useState(0);
+  const [noPath, setNoPath] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const retries = useRef(0);
   const code = stream.streamerCode;
 
@@ -80,6 +90,15 @@ export function RemoteStreamTile({
       return;
     }
     let active = true;
+    let retry = 0;
+    const finish = (reason: string) => {
+      const path = NO_PATH.test(reason);
+      setNoPath(path);
+      setPhase('ended');
+      setErrText(friendlyReason(reason));
+      // O caminho pode abrir a qualquer momento (ou alguém entrar e servir de ponte): continua tentando.
+      if (path) retry = window.setTimeout(() => active && setReconnectTick((n) => n + 1), NO_PATH_RETRY_MS);
+    };
     const player = new VideoPlayer(canvasRef.current!);
     player.onNeedKeyframe = () => api.requestKeyframe(code);
     playerRef.current = player;
@@ -100,20 +119,19 @@ export function RemoteStreamTile({
       } else if (ev.type === 'pending') {
         setPhase('pending');
       } else if (ev.type === 'ended') {
-        if (RETRYABLE.test(ev.reason) && retries.current < 5) {
+        if (RETRYABLE.test(ev.reason) && !NO_PATH.test(ev.reason) && retries.current < 5) {
           retries.current++;
           setPhase('connecting');
           window.setTimeout(() => active && setReconnectTick((n) => n + 1), 700);
         } else {
-          setPhase('ended');
-          setErrText(friendlyReason(ev.reason));
+          finish(ev.reason);
         }
       }
     };
 
     api.watch(code, quality, video, events)
       .then(() => { retries.current = 0; api.setVolume(muted ? 0 : volume, code); })
-      .catch((e) => { if (active) { setPhase('ended'); setErrText(friendlyReason(String(e))); } });
+      .catch((e) => { if (active) finish(String(e)); });
 
     const t = setInterval(() => {
       if (!document.hidden) api.viewerStatus(code).then((s) => active && setStatus(s)).catch(() => {});
@@ -122,6 +140,7 @@ export function RemoteStreamTile({
     return () => {
       active = false;
       clearInterval(t);
+      clearTimeout(retry);
       api.stopWatch(code);
       player.close();
     };
@@ -150,6 +169,19 @@ export function RemoteStreamTile({
   // (720p sem a camada 720p vira a original). A escolhida fica guardada em `quality` e vale para a próxima conexão.
   const shownQuality: Quality = watching && status ? status.quality : quality;
   const autoDown = !!(watching && status?.autoLayer && shownQuality !== 'original');
+  // Aviso curto só quando a qualidade desce; o selo do menu de qualidade continua mostrando "AUTO".
+  const lastNotice = useRef<{ q: Quality; at: number } | null>(null);
+  useEffect(() => {
+    if (!autoDown || !qualityNoticeOn()) return;
+    const last = lastNotice.current;
+    // Rede que fica subindo e descendo não repete o mesmo aviso o tempo todo.
+    if (last && last.q === shownQuality && Date.now() - last.at < 5 * 60_000) return;
+    lastNotice.current = { q: shownQuality, at: Date.now() };
+    setNotice(`Sua internet oscilou: ${QUALITY_LABEL[shownQuality]} por enquanto, para a imagem não travar`);
+    const t = window.setTimeout(() => setNotice(null), NOTICE_MS);
+    return () => { clearTimeout(t); setNotice(null); };
+  }, [autoDown, shownQuality]);
+  const waitingPath = watching && !!status?.relayBlocked;
   // Original de 720p ou menos: não existe camada 720p, então a opção não faz sentido.
   const hide720 = shownQuality === 'original' && !!v && v.height <= 720;
   const qualityOptions = QUALITY_OPTIONS.filter((o) => !(hide720 && o.q === 'medium'));
@@ -177,33 +209,37 @@ export function RemoteStreamTile({
         </div>
       )}
 
-      {watching && phase !== 'playing' && (
+      {watching && phase !== 'playing' && !(waitingPath && phase !== 'ended') && (
         <div className="overlay-msg">
           <div className="box">
             {phase === 'connecting' && <><div className="spinner" /><div>Conectando a {stream.streamerName}…</div></>}
             {phase === 'pending' && <><div className="spinner" /><div>Aguardando aceitação…</div></>}
             {phase === 'ended' && (
               <>
-                <div style={{ color: 'var(--text)' }}>{errText}</div>
-                <button className="btn sm" onClick={() => setReconnectTick((n) => n + 1)}>Tentar novamente</button>
+                <div style={{ color: 'var(--text)', fontWeight: noPath ? 600 : 400 }}>{errText}</div>
+                {noPath && <div className="dim small">O ArcaCast tenta de novo sozinho em alguns segundos.</div>}
+                <button className="btn sm" onClick={() => setReconnectTick((n) => n + 1)}>{noPath ? 'Tentar agora' : 'Tentar novamente'}</button>
+                {noPath && <PathHelp name={stream.streamerName} />}
               </>
             )}
           </div>
         </div>
       )}
 
-      {watching && status?.relayBlocked && (
-        <div className="tile-banner">
-          <span style={{ color: 'var(--accent)' }}>●</span>
-          <span className="grow">Sem caminho UDP direto (CGNAT estrito). Se outro amigo entrar na sala, ele servirá de ponte automática.</span>
+      {waitingPath && phase !== 'ended' && (
+        <div className="overlay-msg path-wait">
+          <div className="box">
+            <div className="spinner" />
+            <div style={{ color: 'var(--text)', fontWeight: 600 }}>Abrindo caminho direto até {stream.streamerName}…</div>
+            <div className="dim small">A imagem aparece assim que os dois PCs conseguirem se ligar. Você não precisa fazer nada.</div>
+            <PathHelp name={stream.streamerName} />
+          </div>
         </div>
       )}
 
-      {autoDown && !status?.relayBlocked && (
-        <div className="tile-banner">
-          <span style={{ color: 'var(--accent)' }}>●</span>
-          <span className="grow">Sua conexão não estava aguentando a qualidade original. Mudamos só a sua tela para {QUALITY_LABEL[shownQuality]}; ela volta sozinha quando a rede melhorar.</span>
-          <button className="btn sm ghost" onClick={() => void changeQuality('original')}>Voltar para original</button>
+      {watching && phase === 'playing' && !waitingPath && (status?.reconnecting || notice) && (
+        <div className="tile-notice" role="status">
+          {status?.reconnecting ? 'Trocando de caminho, a imagem já volta…' : notice}
         </div>
       )}
 
@@ -216,7 +252,7 @@ export function RemoteStreamTile({
             <span className={status?.direct ? 'p2p' : ''}>
               {status ? `${status.direct ? 'P2P' : 'PONTE'}${status.viaRelay ? ' ↳REDE' : ''}` : '…'}
             </span>
-            <span className="sep">•</span><span>{status ? `${status.rttMs.toFixed(0)} ms` : '—'}</span>
+            <span className="sep">•</span><span title={status?.smoothMs ? `Folga de ${Math.round(status.smoothMs)} ms para a imagem sair lisa` : undefined}>{status ? `${status.rttMs.toFixed(0)} ms` : '—'}</span>
             <span className="sep">•</span><span>{v ? `${v.height}p${status ? Math.round(status.fps) : v.fps}` : '—'}</span>
             <span className="sep">•</span><span>{status ? `${(status.kbps / 1000).toFixed(1)} Mbps` : '—'}</span>
             <span className="sep">•</span><span>{v ? `${v.codec.toUpperCase()}${hw ? ' HW' : ''}` : '—'}</span>
@@ -393,7 +429,7 @@ function LocalPreviewTile({
             <button className="btn sm" onClick={() => void api.openCameraPrivacy()}>Abrir configurações da câmera</button>
           )}
           {hostStatus?.error && (
-            <button className="btn sm" onClick={onEdit}>{hostStatus.errorKind ? 'Trocar fonte' : 'Trocar janela'}</button>
+            <button className="btn sm" onClick={onEdit}>Escolher outra tela</button>
           )}
         </div>
       )}
@@ -402,7 +438,7 @@ function LocalPreviewTile({
         <button className="btn sm ghost" onClick={() => setPreviewOn((p) => !p)} title="Pausar/mostrar retorno visual local">
           {previewOn ? <><EyeOff /> Ocultar prévia</> : <><Eye /> Mostrar prévia</>}
         </button>
-        <button className="btn sm ghost" onClick={onEdit}><Sliders /> Fonte / Áudio</button>
+        <button className="btn sm ghost" onClick={onEdit}><Sliders /> Trocar tela ou áudio</button>
         {canFocus && (
           <button className="btn sm ghost" onClick={onFocus}>
             {focused ? 'Ver lado a lado' : 'Focar tela'}
@@ -424,13 +460,19 @@ interface RoomProps {
   windowVisible: boolean;
   onHostReqChange: (r: HostReq) => void;
   onOpenSetup: (mode: 'new' | 'edit', commonCodecs?: ('h264' | 'hevc' | 'av1')[]) => void;
+  /** A escolha de tela está aberta por cima: os atalhos de teclado da sala ficam quietos. */
+  covered: boolean;
+  contacts: Contact[];
+  onAddContact: (code: string, nick: string) => void;
+  onOpenChat: (id: string) => void;
   onStopMyStream: () => Promise<void>;
   onLeaveRoom: () => Promise<void>;
   notify: (msg: string, error?: boolean) => void;
 }
 
 export function Room({
-  info, directFallbackCode, hostReq, startedAt, windowVisible, onHostReqChange, onOpenSetup, onStopMyStream, onLeaveRoom, notify,
+  info, directFallbackCode, hostReq, startedAt, windowVisible, onHostReqChange, onOpenSetup, covered, contacts, onAddContact, onOpenChat,
+  onStopMyStream, onLeaveRoom, notify,
 }: RoomProps) {
   const [room, setRoom] = useState<RoomStatus | null>(null);
   const [hostStatus, setHostStatus] = useState<HostStatus | null>(null);
@@ -523,7 +565,7 @@ export function Room({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (covered || e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === 'f' || e.key === 'F11') {
         e.preventDefault();
         void toggleFullscreen();
@@ -534,7 +576,7 @@ export function Room({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [fullscreen, toggleFullscreen]);
+  }, [fullscreen, toggleFullscreen, covered]);
 
   const handleLeave = async () => {
     if (isTauri) {
@@ -643,9 +685,16 @@ export function Room({
     ? focusedId
     : null;
 
-  const applyHostUpdate = async (next: HostReq) => {
+  // Uma mudança de cada vez, na ordem dos cliques; se falhar, a tela volta a mostrar o que está valendo.
+  const updates = useRef<Promise<void>>(Promise.resolve());
+  const applyHostUpdate = (next: HostReq) => {
+    const before = hostReq;
     onHostReqChange(next);
-    try { await api.updateHost(next); } catch (e) { notify(String(e), true); }
+    updates.current = updates.current.then(() => api.updateHost(next)).then(refreshAll).catch((e) => {
+      if (before) onHostReqChange(before);
+      notify(String(e), true);
+    });
+    return updates.current;
   };
 
   const activeMode: ContentMode = hostReq?.contentMode ?? (hostReq?.fps === 30 ? 'reading' : 'games');
@@ -686,7 +735,7 @@ export function Room({
           <h1 className="ellipsis" style={{ fontWeight: 600, fontSize: 14, marginLeft: 4 }}>
             {room ? `Sala de ${room.ownerName}` : 'Transmissão'}
           </h1>
-          <span className="dim small">· {members.length || 1} na sala{totalStreams > 0 ? ` · ${totalStreams}/2 telas` : ''}</span>
+          <span className="dim small ellipsis">· {members.length || 1} na sala{totalStreams > 0 ? ` · ${totalStreams}/2 telas` : ''}</span>
           {room?.hasPassword && <span className="chip" title="Só entra quem digitar a senha"><Lock width={11} /> COM SENHA</span>}
 
           <div className="spacer" />
@@ -708,9 +757,15 @@ export function Room({
               <Broadcast /> Transmitir tela
             </button>
           ) : (
+            <>
+            <button className="btn sm" title="Escolher outra janela, tela, câmera ou áudio sem parar a transmissão"
+              onClick={() => onOpenSetup('edit', room?.commonCodecs)}>
+              <Monitor /> Trocar tela
+            </button>
             <button className="btn sm danger" title="Para apenas a sua tela (você continua na sala)" onClick={() => void onStopMyStream()}>
               <StopScreen /> Parar minha tela
             </button>
+            </>
           )}
 
           <button className="btn sm" onClick={async () => {
@@ -819,29 +874,41 @@ export function Room({
           {/* Painel de controle de quem transmite: Modo Simplificado por padrão + Checkbox de Opções Avançadas! */}
           {hosting && hostReq && !fullscreen && !pip && (
             <div className="host-deck panel">
-              <div className="deck-simple-grid">
-                <div className="col" style={{ gap: 6 }}>
-                  <div className="label">Modo da transmissão</div>
-                  <ContentModePicker value={activeMode} onChange={pickContentMode} />
+              <div className="deck-head">
+                <span className="deck-title">Sua transmissão</span>
+                <div className="option adv-toggle" onClick={toggleAdvancedHost}>
+                  <div className={`check ${showAdvancedHost ? 'on' : ''}`}>{showAdvancedHost && <Check />}</div>
+                  <span className="tiny dim">Opções avançadas</span>
+                </div>
+              </div>
+              {/* Três colunas com a mesma estrutura: rótulo, controle e uma linha de explicação. */}
+              <div className="deck-cols">
+                <div className="deck-col deck-mode">
+                  <div className="label">Modo</div>
+                  <div className="seg full">
+                    {CONTENT_MODES.map((m) => (
+                      <button key={m.id} className={activeMode === m.id ? 'on' : ''} onClick={() => pickContentMode(m.id)}>{m.label}</button>
+                    ))}
+                  </div>
+                  <div className="deck-hint">{CONTENT_MODES.find((m) => m.id === activeMode)?.hint}</div>
                 </div>
 
-                <div className="col" style={{ gap: 8 }}>
-                  <div className="section-head">
-                    <div className="label">Qualidade</div>
-                    <div className="option adv-toggle" onClick={toggleAdvancedHost}>
-                      <div className={`check ${showAdvancedHost ? 'on' : ''}`}>{showAdvancedHost && <Check />}</div>
-                      <span className="tiny dim">Opções avançadas</span>
-                    </div>
-                  </div>
-                  <ResolutionPicker value={activeRes} onChange={pickResolution} />
+                <div className="deck-col">
+                  <div className="label">Qualidade</div>
+                  <ResolutionPicker short value={activeRes} onChange={pickResolution} />
+                  <div className="deck-hint">Até {hostReq.fps} fps · {(hostReq.bitrateKbps / 1000).toFixed(1).replace('.', ',')} Mbps por pessoa</div>
+                </div>
 
+                <div className="deck-col">
+                  <div className="label">Áudio</div>
+                  <AudioPicker req={hostReq} onChange={(a) => void applyHostUpdate({ ...hostReq, ...a })} />
                   {hostStatus?.audio.length ? (
-                    <div className="col" style={{ gap: 5, marginTop: 2 }}>
+                    <div className="deck-volumes">
                       {hostStatus.audio.map((a) => (
-                        <div key={a.name} className="row" style={{ gap: 8 }}>
-                          <span className="ellipsis tiny dim" style={{ width: 92 }}>{a.name}</span>
+                        <div key={a.name} className="row" title={`Volume de ${a.name} na transmissão`}>
+                          <span className="ellipsis tiny dim deck-app">{a.name}</span>
                           <div className="grow"><Meter peak={a.peak} /></div>
-                          <input style={{ width: 84 }} type="range" min={0} max={150} value={Math.round((gains[a.name] ?? 1) * 100)}
+                          <input style={{ width: 70 }} type="range" min={0} max={150} value={Math.round((gains[a.name] ?? 1) * 100)}
                             onChange={(e) => {
                               const g = Number(e.target.value) / 100;
                               setGains((x) => ({ ...x, [a.name]: g }));
@@ -850,9 +917,7 @@ export function Room({
                         </div>
                       ))}
                     </div>
-                  ) : (
-                    <div className="faint tiny">Transmissão sem áudio. Use "Fonte / Áudio" na prévia para incluir som de apps.</div>
-                  )}
+                  ) : <div className="deck-hint">Ninguém ouve o seu PC agora</div>}
                 </div>
               </div>
 
@@ -931,13 +996,15 @@ export function Room({
                 {members.map((m) => {
                   const isStreaming = room?.streams.some((s) => s.streamerId === m.id);
                   const viewerDetail = hostStatus?.members.find((vm) => vm.id === m.id);
+                  const me = m.id === info.id;
+                  const contact = contacts.find((c) => c.id === m.id);
                   return (
                     <div key={m.id} className="member">
-                      <Avatar nick={m.name} color={m.color} size={26} />
+                      <Avatar nick={m.name} color={m.color} size={28} />
                       <div className="grow">
                         <div className="row" style={{ gap: 6 }}>
                           <span className="ellipsis small" style={{ fontWeight: 500 }}>
-                            {m.name}{m.id === info.id ? ' (você)' : ''}
+                            {m.name}{me ? ' (você)' : ''}
                           </span>
                           {isStreaming && <span className="live-badge" style={{ height: 16, fontSize: 9, padding: '0 5px' }}>TELA</span>}
                         </div>
@@ -945,14 +1012,24 @@ export function Room({
                           {m.isOwner ? 'Anfitrião' : m.direct ? `P2P · ${m.rttMs} ms` : `Ponte · ${m.rttMs} ms`}
                           {viewerDetail?.via ? ` · via ${viewerDetail.via}` : ''}
                           {viewerDetail && viewerDetail.quality !== 'original' ? ` · ${QUALITY_LABEL[viewerDetail.quality]}` : ''}
-                          {viewerDetail?.relayBlocked ? ' · CGNAT aguardando ponte' : ''}
+                          {viewerDetail?.relayBlocked ? ' · abrindo caminho direto' : ''}
                         </div>
                       </div>
-                      {isOwner && m.id !== info.id && (
-                        <button className="icon-btn sm kick" title={`Remover ${m.name} da sala`}
-                          onClick={() => { void api.kick(m.id); notify(`${m.name} foi removido da sala.`); }}>
-                          <X />
-                        </button>
+                      {!me && (
+                        <div className="member-icons">
+                          {isOwner && (
+                            <button className="icon-btn sm kick" title={`Remover ${m.name} da sala`}
+                              onClick={() => { void api.kick(m.id); notify(`${m.name} foi removido da sala.`); }}><X /></button>
+                          )}
+                          {!contact ? (
+                            <button className="icon-btn sm" title={`Adicionar ${m.name} aos contatos`} onClick={() => onAddContact(m.code, m.name)}><UserPlus /></button>
+                          ) : contact.pending || contact.awaiting ? (
+                            <button className="icon-btn sm" title={`Pedido enviado, falta ${m.name} aceitar. Clique para pedir de novo.`}
+                              onClick={() => onAddContact(m.code, m.name)}><Clock /></button>
+                          ) : (
+                            <button className="icon-btn sm" title={`Conversar com ${m.name}`} onClick={() => onOpenChat(contact.id)}><Chat /></button>
+                          )}
+                        </div>
                       )}
                     </div>
                   );

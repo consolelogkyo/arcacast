@@ -154,7 +154,8 @@ export function Setup({ mode, initial, commonCodecs, inExistingRoom, onCancel, o
       await onSubmit({
         targetId: target,
         audio: audioMode === 'apps' ? Object.entries(selected).map(([pid, gain]) => ({
-          pid: Number(pid), name: apps.find((a) => a.pid === Number(pid))?.name ?? `App ${pid}`, gain,
+          pid: Number(pid), name: apps.find((a) => a.pid === Number(pid))?.name
+            ?? initial?.audio.find((a) => a.pid === Number(pid))?.name ?? `App ${pid}`, gain,
         })) : [],
         excludePid: audioMode === 'exclude' ? excludePid : null,
         codec: codecAllowed(codec) ? codec : 'h264',
@@ -178,8 +179,8 @@ export function Setup({ mode, initial, commonCodecs, inExistingRoom, onCancel, o
     <div className="setup">
       <div className="page-head">
         <button className="icon-btn" title="Voltar" onClick={onCancel}><Back /></button>
-        <h1>{mode === 'new' ? 'Compartilhar tela' : 'Ajustar transmissão'}</h1>
-        {mode === 'edit' && <span className="live-badge">AO VIVO</span>}
+        <h1>{mode === 'new' ? 'Compartilhar tela' : 'Trocar tela ou áudio'}</h1>
+        {mode === 'edit' && <><span className="live-badge">AO VIVO</span><span className="dim small">Sua transmissão continua no ar enquanto você escolhe</span></>}
         <div className="summary grow" style={{ justifyContent: 'flex-end', marginLeft: 16 }}>
           {chosen ? <SourceIcon t={chosen} size={16} /> : null}
           <span className="ellipsis" style={{ color: error ? 'var(--danger)' : undefined }}>

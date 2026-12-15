@@ -44,4 +44,11 @@ export const Move = (p: P) => <svg {...base} {...p}><path d="M12 3v18M3 12h18M9 
 export const Lock = (p: P) => <svg {...base} {...p}><rect x="5" y="10.5" width="14" height="10" rx="1.5" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" /></svg>;
 export const Sparkle = (p: P) => <svg {...base} {...p}><path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1-5.1-1.9 5.1-1.9z" /><path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z" /></svg>;
 export const Folder = (p: P) => <svg {...base} {...p}><path d="M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2h8A1.5 1.5 0 0 1 20.5 9v8.5A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" /></svg>;
+export const ArrowUp = (p: P) => <svg {...base} strokeWidth={2.2} {...p}><path d="M12 19V5.5M6 11.5l6-6 6 6" /></svg>;
+export const Clock = (p: P) => <svg {...base} {...p}><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></svg>;
+export const Chat = (p: P) => <svg {...base} {...p}><path d="M4 5.5h16v11H11l-4.5 3.5v-3.5H4z" /></svg>;
+export const User = (p: P) => <svg {...base} {...p}><circle cx="12" cy="8.5" r="3.8" /><path d="M4.5 20a7.5 7.5 0 0 1 15 0" /></svg>;
+export const Help = (p: P) => <svg {...base} {...p}><circle cx="12" cy="12" r="9" /><path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.8.4-1.1.9-1.1 1.8M12 16.8v.2" /></svg>;
+export const Info = (p: P) => <svg {...base} {...p}><circle cx="12" cy="12" r="9" /><path d="M12 11v5.5M12 7.5v.2" /></svg>;
+export const Power = (p: P) => <svg {...base} {...p}><path d="M12 3.5v8M7 6.5a8 8 0 1 0 10 0" /></svg>;
 export const Pencil = (p: P) => <svg {...base} {...p}><path d="M15.5 4.5l4 4L8 20H4v-4L15.5 4.5z" /><path d="M13.5 6.5l4 4" /></svg>;

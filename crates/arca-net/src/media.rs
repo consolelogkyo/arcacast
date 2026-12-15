@@ -8,7 +8,7 @@
 //! - Capacidade real de `relay_slots` desconta os filhos já ativos na subárvore de cada repassador.
 //! - Pedidos de keyframe têm cooldown mínimo (1,2 s) para que 1 espectador instável não prejudique a sala.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,22 +21,36 @@ use arca_proto::{
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::path_rtt_ms;
 
 /// Maior access unit aceito (um keyframe 4K de alta qualidade cabe folgado).
 const MAX_FRAME: usize = 8 * 1024 * 1024;
-/// Quadros de vídeo em fila por espectador antes de descartar até o próximo keyframe.
-const VIEWER_QUEUE: usize = 8;
+/// Quadros esperando a vez de ir para a rede, por espectador (o limite de verdade é o atraso, em `SKIP_LAG`).
+const VIEWER_QUEUE: usize = 64;
 /// Quanto tempo um pedido de entrada espera o host decidir.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Intervalo mínimo entre keyframes solicitados pela rede (evita Keyframe Storm).
 const KEYFRAME_COOLDOWN: Duration = Duration::from_millis(1200);
 /// Janela inicial tolerada enquanto o hole punching promove o caminho UDP direto.
 const HOLEPUNCH_GRACE: Duration = Duration::from_millis(3200);
-/// Prazo máximo de envio de um único quadro de vídeo antes de abortar o stream QUIC (`reset`).
-const FRAME_SEND_DEADLINE: Duration = Duration::from_millis(450);
+/// Tempo até desistir de um quadro que o espectador não confirmou (`reset` do stream QUIC).
+const FRAME_SEND_DEADLINE: Duration = Duration::from_millis(2500);
+/// Atraso de envio (fora a margem do ping) a partir do qual paramos de empilhar quadros.
+const SKIP_LAG_MS: f64 = 900.0;
+/// Atraso de envio (fora a margem do ping) em que o ABR age na hora, sem esperar a rodada de 1 s.
+const STUCK_LAG_MS: f64 = 400.0;
+/// Fila vazia o bastante para recomeçar com um keyframe.
+const RESUME_LAG: Duration = Duration::from_millis(250);
+/// Quantas pontes oferecer por vez (cada uma que falha custa alguns segundos a quem está entrando).
+const MAX_BRIDGES: usize = 3;
+/// Depois de oferecer uma ponte que não serviu, tempo até oferecer a mesma de novo.
+const BRIDGE_RETRY: Duration = Duration::from_secs(45);
+/// Espera de quem transmite pelo caminho direto antes de mandar o espectador para uma ponte.
+const DIRECT_WAIT_ROOT: Duration = Duration::from_secs(3);
+/// Espera do repassador: o iroh refaz a tentativa de caminho direto a cada 5 s, então cobre duas.
+const DIRECT_WAIT_BRIDGE: Duration = Duration::from_millis(6500);
 
 pub async fn read_control(recv: &mut RecvStream) -> Result<Control> {
     let mut len = [0u8; 4];
@@ -137,6 +151,13 @@ pub struct ViewerStats {
     pub rtt_ms: f64,
     pub received_kbps: u32,
     pub dropped_frames: u64,
+    /// Fila parada: menor atraso de envio (já sem o ping) ao longo do último segundo. Se nem o menor
+    /// valor volta para perto de zero, a conexão não dá conta do que estamos mandando.
+    pub lag_ms: u32,
+    /// O que a conexão dele confirmou no último segundo.
+    pub delivered_kbps: u32,
+    /// Travado agora: a fila passou do limite e o ABR precisa agir já.
+    pub stuck: bool,
     pub late_frames: u32,
     pub audio_lost: u32,
     pub relay_slots: u8,
@@ -166,6 +187,94 @@ pub enum HostEvent {
     CodecUnsupported { viewer_name: String, fallback: Codec },
 }
 
+/// Quadros mandados a um espectador e ainda não confirmados por ele.
+struct SendTrack {
+    next_id: u64,
+    inflight: BTreeMap<u64, Instant>,
+    /// Menor RTT das duas últimas janelas de 30 s (o RTT atual sobe junto com a fila do roteador).
+    base_rtt: [f64; 2],
+    base_at: Instant,
+    /// Janela de 1 s: menor atraso e bytes confirmados (atual e última completa).
+    window_at: Instant,
+    min_lag: Option<f64>,
+    acked: u64,
+    last: (u32, u32),
+    lag_now: f64,
+    /// Primeiro quadro mandado a este espectador.
+    started: Option<Instant>,
+}
+
+impl SendTrack {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { next_id: 0, inflight: BTreeMap::new(), base_rtt: [f64::MAX; 2], base_at: now, window_at: now, min_lag: None, acked: 0, last: (0, 0), lag_now: 0.0, started: None }
+    }
+
+    fn begin(&mut self) -> u64 {
+        self.next_id += 1;
+        self.started.get_or_insert_with(Instant::now);
+        self.inflight.insert(self.next_id, Instant::now());
+        self.next_id
+    }
+
+    fn finish(&mut self, id: u64, acked: usize) {
+        self.inflight.remove(&id);
+        self.acked += acked as u64;
+    }
+
+    fn rotate(&mut self) {
+        let el = self.window_at.elapsed();
+        if el >= Duration::from_secs(1) {
+            let kbps = self.acked as f64 * 8.0 / el.as_secs_f64() / 1000.0;
+            self.last = (self.min_lag.unwrap_or(0.0) as u32, kbps as u32);
+            (self.window_at, self.min_lag, self.acked) = (Instant::now(), None, 0);
+        }
+    }
+
+    /// Atraso de envio agora: idade do quadro mais antigo sem confirmação, descontado o ping.
+    fn sample(&mut self, rtt_ms: f64) -> Duration {
+        if rtt_ms > 0.0 {
+            if self.base_at.elapsed() > Duration::from_secs(30) {
+                self.base_rtt = [rtt_ms, self.base_rtt[0]];
+                self.base_at = Instant::now();
+            }
+            self.base_rtt[0] = self.base_rtt[0].min(rtt_ms);
+        }
+        let base = self.base();
+        let age = self.inflight.values().next().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let lag = (age - base).max(0.0);
+        self.rotate();
+        self.min_lag = Some(self.min_lag.map_or(lag, |m| m.min(lag)));
+        self.lag_now = lag;
+        Duration::from_micros((lag * 1000.0) as u64)
+    }
+
+    fn base(&self) -> f64 {
+        let b = self.base_rtt[0].min(self.base_rtt[1]);
+        if b == f64::MAX { 0.0 } else { b }
+    }
+
+    /// Um pacote perdido leva mais um ping para ser confirmado; isso não é fila.
+    fn over(&self, limit_ms: f64) -> bool {
+        // No começo a conexão dobra a velocidade a cada ida e volta: com ping alto o primeiro keyframe
+        // (grande) leva várias. Sem esta folga, quem mora longe era rebaixado para 480p só por entrar.
+        let base = self.base();
+        let starting = self.started.is_some_and(|t| t.elapsed().as_secs_f64() * 1000.0 < base * 12.0);
+        self.lag_now > limit_ms + base * if starting { 5.0 } else { 1.25 }
+    }
+
+    fn summary(&mut self) -> (u32, u32) {
+        self.rotate();
+        self.last
+    }
+
+    /// Banda entregue agora (janela atual, se já dá para medir).
+    fn kbps_now(&self) -> u32 {
+        let el = self.window_at.elapsed().as_secs_f64();
+        if el < 0.3 { self.last.1 } else { (self.acked as f64 * 8.0 / el / 1000.0) as u32 }
+    }
+}
+
 struct ViewerSlot {
     id: EndpointId,
     conn: Connection,
@@ -175,7 +284,7 @@ struct ViewerSlot {
     decoders: Vec<Codec>,
     relay_slots: u8,
     layer: AtomicU8,
-    video_tx: mpsc::Sender<VideoPacket>,
+    video_tx: mpsc::Sender<(u64, u64, VideoPacket)>,
     /// Descartando até o próximo keyframe (fila encheu ou acabou de trocar de camada).
     resync: AtomicBool,
     /// O `resync` atual veio de perda (fila cheia ou pedido de keyframe do espectador). Só aí os quadros
@@ -183,6 +292,11 @@ struct ViewerSlot {
     /// não é rede ruim: contar fazia o ABR rebaixar quem acabou de entrar ou de subir de camada 2 s depois.
     resync_loss: AtomicBool,
     stats: Mutex<ViewerStats>,
+    track: Mutex<SendTrack>,
+    /// Muda quando o que está a caminho não interessa mais (troca de camada): os envios são abortados.
+    epoch: watch::Sender<u64>,
+    /// Último keyframe mandado a ele.
+    key_sent: Mutex<Option<Instant>>,
     dropped: AtomicU64,
     /// Quem está abaixo dele na árvore (informado por ele).
     subtree: Mutex<Vec<Member>>,
@@ -196,11 +310,11 @@ struct ViewerSlot {
 
 /// Quadros sem keyframe de uma camada que ainda não começou (em `EARLY_MAX_AGE`) até o espectador
 /// concluir que o keyframe se perdeu e pedir outro.
-const STRAY_MAX: usize = 30;
-const EARLY_MAX_AGE: Duration = Duration::from_secs(1);
+const STRAY_MAX: usize = 120;
+const EARLY_MAX_AGE: Duration = Duration::from_secs(3);
 
 /// Depois de o espectador escolher a qualidade na mão, o ABR respeita a escolha por este tempo.
-const MANUAL_LAYER_HOLD: Duration = Duration::from_secs(90);
+const MANUAL_LAYER_HOLD: Duration = Duration::from_secs(30);
 const NO_NOTICE: u8 = 255;
 
 impl ViewerSlot {
@@ -245,6 +359,9 @@ struct HostInner {
     banned: Mutex<HashSet<EndpointId>>,
     pending: Mutex<HashMap<EndpointId, (JoinRequest, oneshot::Sender<bool>)>>,
     upstream_roster: Mutex<Option<Control>>,
+    /// Pontes já oferecidas a cada espectador sem caminho direto e quando. Sem isso ele voltava de uma
+    /// ponte que não serviu e era mandado para a mesma, até a sessão dele cair.
+    offered: Mutex<HashMap<EndpointId, HashMap<EndpointId, Instant>>>,
 }
 
 /// Lado que transmite (ou repassa) mídia.
@@ -276,6 +393,7 @@ impl MediaHost {
             banned: Mutex::new(HashSet::new()),
             pending: Mutex::new(HashMap::new()),
             upstream_roster: Mutex::new(None),
+            offered: Mutex::new(HashMap::new()),
         });
         (Self { inner }, rx)
     }
@@ -351,6 +469,7 @@ impl MediaHost {
         *self.inner.info.lock().unwrap() = [const { None }; LAYER_COUNT];
         *self.inner.upstream_roster.lock().unwrap() = None;
         *self.inner.last_keyframe.lock().unwrap() = [None; LAYER_COUNT];
+        self.inner.offered.lock().unwrap().clear();
     }
 
     // ----- sala -----
@@ -433,14 +552,39 @@ impl MediaHost {
         *self.inner.upstream_roster.lock().unwrap() = Some(roster);
     }
 
+    /// `None` = quem transmite ainda não nos disse nada sobre esta pessoa. Quem acabou de entrar na sala
+    /// pode bater aqui antes de a lista atualizada chegar; recusar na hora derrubava a entrada dele.
     fn relay_authorized(&self, id: &EndpointId) -> Option<bool> {
         match &*self.inner.upstream_roster.lock().unwrap() {
             Some(Control::Roster { open, allowed, banned, .. }) => {
                 let b = id.as_bytes();
-                Some(!banned.contains(b) && (*open || allowed.contains(b)))
+                if banned.contains(b) {
+                    Some(false)
+                } else {
+                    (*open || allowed.contains(b)).then_some(true)
+                }
             }
             _ => None,
         }
+    }
+
+    /// Pontes para oferecer agora a este espectador (as que ele ainda não tentou há pouco), já anotadas.
+    fn offer_bridges(&self, id: EndpointId) -> Vec<[u8; 32]> {
+        let all = self.bridge_candidates(id);
+        let mut offered = self.inner.offered.lock().unwrap();
+        let mine = offered.entry(id).or_default();
+        mine.retain(|_, t| t.elapsed() < BRIDGE_RETRY);
+        let fresh: Vec<_> = all
+            .into_iter()
+            .filter(|b| EndpointId::from_bytes(b).is_ok_and(|e| !mine.contains_key(&e)))
+            .take(MAX_BRIDGES)
+            .collect();
+        for b in &fresh {
+            if let Ok(e) = EndpointId::from_bytes(b) {
+                mine.insert(e, Instant::now());
+            }
+        }
+        fresh
     }
 
     /// Lista candidatos disponíveis para repasse (ordenados por conexão direta, vagas livres e menor RTT).
@@ -543,6 +687,14 @@ impl MediaHost {
                 s.direct = crate::is_direct(&v.conn);
                 s.relay_blocked = v.is_relay_blocked();
                 s.rtt_ms = path_rtt_ms(&v.conn);
+                {
+                    let mut t = v.track.lock().unwrap();
+                    (s.lag_ms, s.delivered_kbps) = t.summary();
+                    s.stuck = !s.relay_blocked && t.over(STUCK_LAG_MS);
+                    if s.stuck {
+                        s.delivered_kbps = t.kbps_now();
+                    }
+                }
                 s.auto_layer = v.auto_layer.load(Ordering::Relaxed);
                 s.manual_hold = v.manual_at.lock().unwrap().is_some_and(|t| t.elapsed() < MANUAL_LAYER_HOLD);
                 s
@@ -567,11 +719,30 @@ impl MediaHost {
             return false;
         }
         slot.auto_layer.store(layer != LAYER_ORIGINAL, Ordering::Release);
+        slot.layer_notice.store(layer, Ordering::Release);
+        self.restart(&slot, layer);
+        true
+    }
+
+    /// Joga fora o que ainda está a caminho deste espectador e recomeça num keyframe. Com a fila cheia,
+    /// terminar de entregar vídeo velho só atrasa a volta ao normal.
+    pub fn flush_viewer(&self, id: EndpointId) {
+        let slot = self.inner.viewers.lock().unwrap().get(&id).cloned();
+        if let Some(slot) = slot {
+            self.restart(&slot, slot.layer.load(Ordering::Relaxed));
+        }
+    }
+
+    fn restart(&self, slot: &ViewerSlot, layer: u8) {
         slot.resync_loss.store(false, Ordering::Release);
         slot.resync.store(true, Ordering::Release);
-        slot.layer_notice.store(layer, Ordering::Release);
+        slot.epoch.send_modify(|e| *e += 1);
         self.request_keyframe_immediate(layer);
-        true
+    }
+
+    /// Há algum espectador com a fila travada agora? (barato: chamado várias vezes por segundo)
+    pub fn any_stuck(&self) -> bool {
+        self.inner.viewers.lock().unwrap().values().any(|v| v.track.lock().unwrap().over(STUCK_LAG_MS) && !v.is_relay_blocked())
     }
 
     // ----- envio -----
@@ -586,9 +757,20 @@ impl MediaHost {
                 v.resync.store(true, Ordering::Release);
                 continue;
             }
+            let (lag, full) = {
+                let mut t = v.track.lock().unwrap();
+                let lag = t.sample(path_rtt_ms(&v.conn));
+                (lag, t.over(SKIP_LAG_MS))
+            };
             if v.resync.load(Ordering::Acquire) {
+                let loss = v.resync_loss.load(Ordering::Acquire);
+                if loss && lag > RESUME_LAG {
+                    // Ainda escoando o que já foi: mandar um keyframe agora só aumentaria a fila.
+                    v.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 if !pkt.header.keyframe {
-                    if v.resync_loss.load(Ordering::Acquire) {
+                    if loss {
                         v.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                     // Quem estava esperando keyframe precisa pedir um (ex.: hole punch concluiu depois de
@@ -600,12 +782,65 @@ impl MediaHost {
                 v.resync.store(false, Ordering::Release);
                 v.resync_loss.store(false, Ordering::Release);
             }
-            if v.video_tx.try_send(pkt.clone()).is_err() {
-                v.dropped.fetch_add(1, Ordering::Relaxed);
-                v.resync_loss.store(true, Ordering::Release);
-                v.resync.store(true, Ordering::Release);
-                self.inner.keyframe_needed[layer_index(layer)].store(true, Ordering::Release);
+            // O que já está a caminho continua chegando e sendo mostrado; só paramos de empilhar.
+            if full {
+                self.lose(&v);
+                continue;
             }
+            if pkt.header.keyframe {
+                *v.key_sent.lock().unwrap() = Some(Instant::now());
+            }
+            let id = v.track.lock().unwrap().begin();
+            if v.video_tx.try_send((id, *v.epoch.borrow(), pkt.clone())).is_err() {
+                v.track.lock().unwrap().finish(id, 0);
+                self.lose(&v);
+            }
+        }
+    }
+
+    /// Este espectador perdeu (ou vai perder) um quadro: pula até o próximo keyframe e pede um.
+    fn lose(&self, v: &ViewerSlot) {
+        v.dropped.fetch_add(1, Ordering::Relaxed);
+        v.resync_loss.store(true, Ordering::Release);
+        v.resync.store(true, Ordering::Release);
+        self.inner.keyframe_needed[layer_index(v.layer.load(Ordering::Relaxed))].store(true, Ordering::Release);
+    }
+
+    /// Manda cada quadro num stream próprio e acompanha a confirmação. Antes o prazo só valia até os
+    /// dados entrarem no buffer do QUIC (10 MB): numa conexão lenta cabiam dezenas de segundos de vídeo
+    /// velho ali, o espectador desistia dos quadros e a tela congelava sem o host perceber.
+    async fn video_writer(self, slot: Arc<ViewerSlot>, mut rx: mpsc::Receiver<(u64, u64, VideoPacket)>) {
+        while let Some((id, epoch, pkt)) = rx.recv().await {
+            let mut current = slot.epoch.subscribe();
+            if *current.borrow_and_update() != epoch {
+                slot.track.lock().unwrap().finish(id, 0);
+                continue;
+            }
+            let Ok(mut s) = slot.conn.open_uni().await else { return };
+            let (host, slot) = (self.clone(), slot.clone());
+            tokio::spawn(async move {
+                // Quadro mais antigo tem prioridade maior: o decoder precisa deles em ordem, e priorizar o
+                // mais novo fazia o anterior chegar por último (ou estourar o prazo) sob congestionamento.
+                let _ = s.set_priority(-((pkt.header.seq & 0x3FFF_FFFF) as i32));
+                let sending = async {
+                    s.write_all(&pkt.wire).await?;
+                    s.finish()?;
+                    s.stopped().await?;
+                    anyhow::Ok(())
+                };
+                let (ok, stale) = tokio::select! {
+                    r = tokio::time::timeout(FRAME_SEND_DEADLINE, sending) => (matches!(r, Ok(Ok(()))), false),
+                    _ = current.changed() => (false, true),
+                };
+                slot.track.lock().unwrap().finish(id, if ok { pkt.wire.len() } else { 0 });
+                if stale {
+                    let _ = s.reset(1u32.into());
+                } else if !ok {
+                    // Aborta a retransmissão de quadro velho e recomeça num keyframe.
+                    let _ = s.reset(1u32.into());
+                    host.lose(&slot);
+                }
+            });
         }
     }
 
@@ -693,6 +928,7 @@ impl MediaHost {
             self.inner.approved.lock().unwrap().insert(id);
         } else {
             let mut ok = false;
+            // Cada tentativa já conta para o caminho direto, que se forma em paralelo.
             for _ in 0..50 {
                 match self.relay_authorized(&id) {
                     Some(true) => {
@@ -710,12 +946,14 @@ impl MediaHost {
             }
         }
 
-        // 2. Se ainda está via relay e já há potenciais pontes P2P na sala, dá até 1,8 s para o hole punching direto;
-        //    se não promover para UDP direto, redireciona o espectador para testar as pontes da sala!
-        if !crate::is_direct(&conn) && !self.bridge_candidates(id).is_empty() {
-            let wait_until = Instant::now() + Duration::from_millis(1800);
-            while !crate::is_direct(&conn) && Instant::now() < wait_until {
-                tokio::time::sleep(Duration::from_millis(90)).await;
+        // 2. Toda conexão começa pelo relay e vira direta logo depois. O repassador sempre espera por isso
+        //    antes de responder: sem a espera ele recusava na hora quem tinha internet boa ("sem caminho
+        //    direto neste repassador") só porque o caminho ainda estava se formando. Quem transmite só
+        //    espera se tiver outra pessoa para oferecer; senão admite já e continua tentando.
+        if !crate::is_direct(&conn) && (!self.inner.root || !self.bridge_candidates(id).is_empty()) {
+            let wait_until = Instant::now() + if self.inner.root { DIRECT_WAIT_ROOT } else { DIRECT_WAIT_BRIDGE };
+            while !crate::is_direct(&conn) && Instant::now() < wait_until && conn.close_reason().is_none() {
+                tokio::time::sleep(Duration::from_millis(60)).await;
             }
         }
 
@@ -734,7 +972,7 @@ impl MediaHost {
         };
         let need_bridge = !crate::is_direct(&conn);
         if (is_full || need_bridge) && !already_in {
-            let candidates = self.bridge_candidates(id);
+            let candidates = self.offer_bridges(id);
             if !candidates.is_empty() {
                 write_control(&mut send, &Control::Redirect { candidates }).await?;
                 send.finish()?;
@@ -785,6 +1023,9 @@ impl MediaHost {
             resync: AtomicBool::new(true),
             resync_loss: AtomicBool::new(false),
             stats: Mutex::new(ViewerStats { name: name.clone(), ..Default::default() }),
+            track: Mutex::new(SendTrack::new()),
+            epoch: watch::channel(0).0,
+            key_sent: Mutex::new(None),
             dropped: AtomicU64::new(0),
             subtree: Mutex::new(Vec::new()),
             auto_layer: AtomicBool::new(false),
@@ -799,7 +1040,7 @@ impl MediaHost {
         self.request_keyframe_immediate(effective_layer);
         let _ = self.inner.events.send(HostEvent::ViewerJoined { id, name: name.clone() });
 
-        let writer = tokio::spawn(video_writer(conn.clone(), video_rx));
+        let writer = tokio::spawn(self.clone().video_writer(slot.clone(), video_rx));
         let result = self.viewer_control(&slot, send, recv, info).await;
         writer.abort();
         {
@@ -834,9 +1075,7 @@ impl MediaHost {
                             slot.layer_notice.store(notice, Ordering::Release);
                             *slot.manual_at.lock().unwrap() = Some(Instant::now());
                             if next != prev {
-                                slot.resync_loss.store(false, Ordering::Release);
-                                slot.resync.store(true, Ordering::Release);
-                                self.request_keyframe_immediate(next);
+                                self.restart(slot, next);
                                 last_info = None; // Força envio imediato do StreamInfo da nova camada
                                 let next_info = self.inner.info.lock().unwrap()[next as usize].clone();
                                 if let Some(info) = next_info {
@@ -845,6 +1084,12 @@ impl MediaHost {
                                 }
                             }
                         }
+                        // Um keyframe que acabou de sair já resolve este pedido (ele ainda não chegou lá).
+                        // Recomeçar por causa dele jogaria fora uma sequência boa.
+                        Control::RequestKeyframe
+                            if slot.key_sent.lock().unwrap().is_some_and(|t| {
+                                t.elapsed().as_secs_f64() * 1000.0 < path_rtt_ms(&slot.conn) + 300.0
+                            }) => {}
                         Control::RequestKeyframe => {
                             slot.resync_loss.store(true, Ordering::Release);
                             slot.resync.store(true, Ordering::Release);
@@ -857,7 +1102,19 @@ impl MediaHost {
                             s.late_frames = late_frames;
                             s.audio_lost = audio_lost;
                         }
-                        Control::Subtree { members } => *slot.subtree.lock().unwrap() = members,
+                        Control::Subtree { members } => {
+                            // Quem conseguiu entrar por uma ponte volta a poder receber todas no futuro.
+                            let mut offered = self.inner.offered.lock().unwrap();
+                            if !offered.is_empty() {
+                                for m in &members {
+                                    if let Ok(id) = EndpointId::from_bytes(&m.id) {
+                                        offered.remove(&id);
+                                    }
+                                }
+                            }
+                            drop(offered);
+                            *slot.subtree.lock().unwrap() = members;
+                        }
                         Control::Ping { t_us } => write_control(&mut send, &Control::Pong { t_us }).await?,
                         _ => {}
                     }
@@ -866,7 +1123,7 @@ impl MediaHost {
                     // Se este espectador ficou preso em relay (CGNAT) e um 3º amigo com conexão direta entrou depois,
                     // redireciona dinamicamente para usar esse novo amigo como ponte!
                     if slot.is_relay_blocked() {
-                        let candidates = self.bridge_candidates(slot.id);
+                        let candidates = self.offer_bridges(slot.id);
                         if !candidates.is_empty() {
                             write_control(&mut send, &Control::Redirect { candidates }).await?;
                             let _ = send.finish();
@@ -926,46 +1183,12 @@ impl RoomOrHostJoin {
     }
 }
 
-/// Prazo de envio de um quadro: no mínimo `FRAME_SEND_DEADLINE`, crescendo com o RTT (3×, até 900 ms)
-/// para não abortar quadros válidos em conexões longas (ex.: amigo em outro estado).
-fn frame_send_deadline(conn: &Connection) -> Duration {
-    let rtt = path_rtt_ms(conn);
-    let ms = (rtt * 3.0).clamp(FRAME_SEND_DEADLINE.as_millis() as f64, 900.0);
-    Duration::from_millis(ms as u64)
-}
-
-/// Janela de reordenação do receptor: 1,5× RTT + 25 ms, entre 60 e 350 ms.
-/// Um valor fixo de 35 ms descartava quadros que só estavam atrasados por retransmissão QUIC
-/// (que leva ≥ 1 RTT), gerando congelamentos e pedidos de keyframe em internet real.
+/// Quanto o receptor espera por um quadro que falta no meio: 3× RTT + 150 ms, entre 250 ms e 2 s.
+/// Cada quadro vem num stream confiável: ou chega (talvez depois de uma ou duas retransmissões), ou quem
+/// envia avisa com um `reset`. Desistir cedo trocava um atraso de milissegundos por uma tela congelada
+/// até o próximo keyframe; agora quem absorve a espera é o atraso de reprodução (`playout`).
 fn reorder_wait(rtt_ms: f64) -> Duration {
-    Duration::from_millis((rtt_ms * 1.5 + 25.0).clamp(60.0, 350.0) as u64)
-}
-
-/// Envia até 4 quadros concorrentes por espectador com deadline curto e `reset` para evitar bufferbloat/HoL.
-async fn video_writer(conn: Connection, mut rx: mpsc::Receiver<VideoPacket>) {
-    let sem = Arc::new(Semaphore::new(4));
-    while let Some(pkt) = rx.recv().await {
-        let Ok(permit) = sem.clone().acquire_owned().await else { return };
-        let conn2 = conn.clone();
-        let deadline = frame_send_deadline(&conn);
-        tokio::spawn(async move {
-            let _permit = permit;
-            let Ok(mut s) = conn2.open_uni().await else { return };
-            // Quadro mais antigo tem prioridade maior: o decoder precisa deles em ordem, e priorizar o
-            // mais novo fazia o anterior chegar por último (ou estourar o prazo) sob congestionamento.
-            let _ = s.set_priority(-((pkt.header.seq & 0x3FFF_FFFF) as i32));
-            let res = tokio::time::timeout(deadline, async {
-                s.write_all(&pkt.wire).await?;
-                s.finish()?;
-                anyhow::Ok(())
-            })
-            .await;
-            if !matches!(res, Ok(Ok(()))) {
-                // Aborta retransmissão QUIC de quadro atrasado para não segurar banda nem subir ping.
-                let _ = s.reset(1u32.into());
-            }
-        });
-    }
+    Duration::from_millis((rtt_ms * 3.0 + 150.0).clamp(250.0, 2000.0) as u64)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -997,14 +1220,29 @@ enum Attempt {
     Redirect(Vec<EndpointId>),
 }
 
-async fn attempt(ep: &Endpoint, node: EndpointId, hello: &Control, on_pending: &mut (dyn FnMut() + Send)) -> Result<Attempt> {
-    let conn = tokio::time::timeout(Duration::from_secs(20), ep.connect(node, ALPN_MEDIA))
+/// Uma ponte que não responde não pode segurar a entrada: há outras, e o host é o último recurso.
+const BRIDGE_CONNECT: Duration = Duration::from_secs(8);
+const BRIDGE_ANSWER: Duration = Duration::from_secs(13);
+
+async fn attempt(ep: &Endpoint, node: EndpointId, bridge: bool, hello: &Control, on_pending: &mut (dyn FnMut() + Send)) -> Result<Attempt> {
+    let limit = if bridge { BRIDGE_CONNECT } else { Duration::from_secs(20) };
+    let conn = tokio::time::timeout(limit, ep.connect(node, ALPN_MEDIA))
         .await
         .map_err(|_| anyhow!("não foi possível alcançar quem transmite (offline ou sem caminho de rede)"))?
         .context("conectando")?;
     let (mut send, mut recv) = conn.open_bi().await?;
     write_control(&mut send, hello).await?;
-    let mut first = read_control(&mut recv).await;
+    let mut first = if bridge {
+        match tokio::time::timeout(BRIDGE_ANSWER, read_control(&mut recv)).await {
+            Ok(r) => r,
+            Err(_) => {
+                conn.close(0u32.into(), b"bye");
+                bail!("a ponte não respondeu");
+            }
+        }
+    } else {
+        read_control(&mut recv).await
+    };
     if matches!(first, Ok(Control::Pending)) {
         on_pending();
         first = read_control(&mut recv).await;
@@ -1020,6 +1258,11 @@ async fn attempt(ep: &Endpoint, node: EndpointId, hello: &Control, on_pending: &
             Err(anyhow!("{}", reason.unwrap_or_else(|_| "conexão encerrada".into())))
         }
     }
+}
+
+/// Motivos em que tentar de novo não adianta (decisão de quem transmite ou versão diferente).
+pub fn is_final_reason(reason: &str) -> bool {
+    ["recusou", "removido", "versao", "sala com senha", "encerrada", "nao autorizado"].iter().any(|r| reason.contains(r))
 }
 
 pub struct MediaViewer {
@@ -1045,41 +1288,43 @@ impl MediaViewer {
             relay_slots: opts.relay_slots,
             layer: opts.layer,
         };
-        let mut frontier = if candidates_hint.is_empty() { vec![host] } else { candidates_hint };
-        if !frontier.contains(&host) {
-            frontier.push(host);
-        }
-        let mut tried = HashSet::new();
-        let mut last_err = None;
-        let mut joined = None;
-        'levels: for _depth in 0..5 {
-            let mut next = Vec::new();
-            for node in frontier.drain(..) {
-                if node == ep.id() || !tried.insert(node) {
-                    continue;
-                }
-                match attempt(ep, node, &hello, on_pending).await {
-                    Ok(Attempt::Joined(c, s, r, first)) => {
-                        joined = Some((c, s, r, first, node));
-                        break 'levels;
-                    }
-                    Ok(Attempt::Redirect(c)) => next.extend(c),
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        if msg.contains("recusou") || msg.contains("removido") || msg.contains("versao") {
-                            return Err(e);
+        // Pontes primeiro; sem nenhuma que sirva, volta para quem transmite. Ele lembra quais já ofereceu
+        // e então nos aceita mesmo sem caminho direto (o vídeo espera o caminho abrir). Antes, quando as
+        // pontes falhavam, a entrada terminava no erro da última: "sem caminho direto neste repassador".
+        let mut bridges: VecDeque<EndpointId> = candidates_hint.into_iter().filter(|n| *n != host && *n != ep.id()).collect();
+        let mut tried: HashSet<EndpointId> = bridges.iter().copied().collect();
+        let mut host_visits = 0;
+        let (conn, send, recv, first, upstream) = loop {
+            let bridge = bridges.pop_front();
+            let node = bridge.unwrap_or(host);
+            if bridge.is_none() {
+                host_visits += 1;
+            }
+            match attempt(ep, node, bridge.is_some(), &hello, on_pending).await {
+                Ok(Attempt::Joined(c, s, r, first)) => break (c, s, r, first, node),
+                Ok(Attempt::Redirect(c)) => {
+                    let fresh: Vec<_> = c.into_iter().filter(|n| *n != host && *n != ep.id() && tried.insert(*n)).collect();
+                    tracing::info!("conexão: {} ponte(s) oferecida(s)", fresh.len());
+                    if fresh.is_empty() && bridge.is_none() {
+                        // Host de versão antiga, que repete as mesmas pontes: dá tempo ao caminho direto.
+                        if host_visits >= 4 {
+                            bail!("sem caminho direto");
                         }
-                        last_err = Some(e);
+                        tokio::time::sleep(Duration::from_secs(2)).await;
                     }
+                    bridges.extend(fresh);
                 }
+                Err(e) if bridge.is_some() => {
+                    let reason = format!("{e:#}");
+                    // Só quem transmite decide de verdade; a ponte pode estar com a lista desatualizada.
+                    tracing::info!("conexão: ponte não serviu ({reason})");
+                }
+                // Quem transmite acabou de abrir o app: o endereço leva ~1 s para ser publicado.
+                Err(e) if host_visits < 3 && format!("{e:#}").contains("addressing information") => {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                Err(e) => return Err(e),
             }
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
-        }
-        let Some((conn, send, recv, first, upstream)) = joined else {
-            return Err(last_err.unwrap_or_else(|| anyhow!("nenhum nó da transmissão aceitou a conexão")));
         };
         let (s, r) = Self::run(conn, send, recv, first).await?;
         Ok((s, r, upstream))
@@ -1156,8 +1401,8 @@ impl MediaViewer {
                 while let Ok(mut s) = conn2.accept_uni().await {
                     let arr_tx = arr_tx.clone();
                     tokio::spawn(async move {
-                        // Maior que o prazo máximo do emissor (900 ms): quem aborta quadro atrasado é o emissor (`reset`).
-                        let res = tokio::time::timeout(Duration::from_millis(1200), s.read_to_end(MAX_FRAME)).await;
+                        // Maior que o prazo do emissor: quem desiste de um quadro é ele (`reset`).
+                        let res = tokio::time::timeout(FRAME_SEND_DEADLINE * 2, s.read_to_end(MAX_FRAME)).await;
                         let item = match res {
                             Ok(Ok(buf)) => match VideoHeader::read(&buf) {
                                 Ok((h, _)) => Ok((h, Bytes::from(buf).slice(VideoHeader::LEN..))),
@@ -1172,12 +1417,13 @@ impl MediaViewer {
             let control = control_tx.clone();
             let conn_rtt = conn.clone();
             tokio::spawn(async move {
-                // Máximo de quadros segurados aguardando a lacuna (~350 ms a 60 fps).
-                const HOLD_MAX: usize = 24;
+                // Máximo de quadros segurados aguardando a lacuna (~2,5 s a 60 fps).
+                const HOLD_MAX: usize = 150;
                 let mut wait = reorder_wait(path_rtt_ms(&conn_rtt));
                 let mut wait_updated = Instant::now();
                 let mut next_seq: Option<u64> = None;
                 let mut waiting_key = false;
+                let mut lost_at: Option<Instant> = None;
                 let mut active_layer: Option<u8> = None;
                 // Quadros comuns de uma camada que ainda não começou (sem keyframe dela), guardados por pouco tempo.
                 let mut early: Vec<(Instant, VideoHeader, Bytes)> = Vec::new();
@@ -1189,8 +1435,10 @@ impl MediaViewer {
                         item = arr_rx.recv() => {
                             let Some(item) = item else { break };
                             let Ok((header, data)) = item else {
-                                if !waiting_key {
-                                    waiting_key = true;
+                                // Quem envia desistiu de um quadro. Os anteriores a ele ainda servem, então
+                                // só pede o keyframe; a lacuna fica para ele preencher.
+                                if !waiting_key && lost_at.is_none_or(|t: Instant| t.elapsed() > Duration::from_millis(500)) {
+                                    lost_at = Some(Instant::now());
                                     let _ = control.send(Control::RequestKeyframe);
                                 }
                                 continue;
@@ -1478,6 +1726,54 @@ mod tests {
         ep_h.close().await;
     }
 
+    /// O caso relatado: o host manda para uma ponte, ela recusa e o espectador precisa voltar para o host
+    /// (que agora o aceita) em vez de terminar com o erro da ponte.
+    #[tokio::test]
+    async fn refused_bridge_falls_back_to_the_host() {
+        let alpn = || vec![ALPN_MEDIA.to_vec()];
+        let ep_h = crate::bind_online(iroh::SecretKey::generate(), alpn()).await;
+        let ep_b = crate::bind_online(iroh::SecretKey::generate(), alpn()).await;
+        let ep_v = crate::bind_online(iroh::SecretKey::generate(), alpn()).await;
+
+        let bridge_id = *ep_b.id().as_bytes();
+        let (ep_b2, ep_h2) = (ep_b.clone(), ep_h.clone());
+        let bridge = tokio::spawn(async move {
+            let inc = accept_hello(ep_b2.accept().await.unwrap().await.unwrap()).await.unwrap();
+            inc.conn.close(10u32.into(), "sem caminho direto neste repassador".as_bytes());
+        });
+        let host = tokio::spawn(async move {
+            for visit in 0..2 {
+                let mut inc = accept_hello(ep_h2.accept().await.unwrap().await.unwrap()).await.unwrap();
+                let answer = if visit == 0 { Control::Redirect { candidates: vec![bridge_id] } } else { info(0) };
+                write_control(&mut inc.send, &answer).await.unwrap();
+                if visit == 0 {
+                    inc.conn.closed().await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        });
+        let opts = JoinOptions { name: "V".into(), color: "#fff".into(), decoders: vec![Codec::H264], relay_slots: 0, layer: 0 };
+        let (_v, _rx, up) = MediaViewer::connect(&ep_v, ep_h.id(), Vec::new(), opts, &mut || {}).await.expect("volta para o host");
+        assert_eq!(up, ep_h.id());
+        bridge.await.unwrap();
+        host.abort();
+    }
+
+    #[test]
+    fn bridge_waits_for_the_roster_but_respects_bans() {
+        let (a, b) = (iroh::SecretKey::generate().public(), iroh::SecretKey::generate().public());
+        let (relay, _rx) = MediaHost::new(iroh::SecretKey::generate().public(), false);
+        assert_eq!(relay.relay_authorized(&a), None);
+        let roster = |allowed: Vec<[u8; 32]>| Control::Roster { members: vec![], open: false, allowed, banned: vec![*b.as_bytes()] };
+        relay.set_upstream_roster(roster(vec![]));
+        // Entrou na sala agora: a lista ainda não chegou aqui. Espera em vez de recusar.
+        assert_eq!(relay.relay_authorized(&a), None);
+        assert_eq!(relay.relay_authorized(&b), Some(false));
+        relay.set_upstream_roster(roster(vec![*a.as_bytes()]));
+        assert_eq!(relay.relay_authorized(&a), Some(true));
+    }
+
     #[test]
     fn medium_layer_maps_to_original_when_missing() {
         let id = iroh::SecretKey::generate().public();
@@ -1491,9 +1787,9 @@ mod tests {
 
     #[test]
     fn reorder_wait_follows_rtt_within_bounds() {
-        assert_eq!(reorder_wait(0.0), Duration::from_millis(60)); // LAN
-        assert_eq!(reorder_wait(40.0), Duration::from_millis(85)); // mesma cidade
-        assert_eq!(reorder_wait(150.0), Duration::from_millis(250));
-        assert_eq!(reorder_wait(900.0), Duration::from_millis(350)); // teto
+        assert_eq!(reorder_wait(0.0), Duration::from_millis(250)); // LAN
+        assert_eq!(reorder_wait(40.0), Duration::from_millis(270)); // mesma cidade
+        assert_eq!(reorder_wait(245.0), Duration::from_millis(885)); // ping alto: cabem 2 retransmissões
+        assert_eq!(reorder_wait(900.0), Duration::from_millis(2000)); // teto
     }
 }

@@ -44,12 +44,12 @@ export function ContentModePicker({ value, onChange }: { value: ContentMode; onC
 }
 
 /** Seletor limpo de resolução/qualidade mantido visível mesmo no modo simplificado. */
-export function ResolutionPicker({ value, onChange }: { value: ResId; onChange: (r: ResId) => void }) {
+export function ResolutionPicker({ value, short, onChange }: { value: ResId; short?: boolean; onChange: (r: ResId) => void }) {
   return (
     <div className="seg full">
       {RESOLUTIONS.map((r) => (
         <button key={r.id} className={value === r.id ? 'on' : ''} onClick={() => onChange(r.id)}>
-          {r.label}
+          {short ? r.label.split(' · ')[0] : r.label}
         </button>
       ))}
     </div>
