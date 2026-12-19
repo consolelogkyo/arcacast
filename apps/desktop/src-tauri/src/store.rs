@@ -100,6 +100,9 @@ pub struct Store {
     /// Posição e aparência do aviso "AO VIVO".
     #[serde(default)]
     pub overlay: crate::social::OverlayCfg,
+    /// Quem assiste pode desenhar e pingar na nossa transmissão.
+    #[serde(default = "yes")]
+    pub marks_allowed: bool,
 }
 
 fn default_auto_away() -> u8 {
@@ -120,6 +123,7 @@ impl Default for Store {
             availability: Default::default(),
             auto_away_min: default_auto_away(),
             overlay: Default::default(),
+            marks_allowed: true,
         }
     }
 }

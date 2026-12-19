@@ -1,5 +1,7 @@
 // Ajustes: categorias à esquerda, opções à direita. Para acrescentar uma opção, use <Row>; para uma
 // categoria nova, acrescente em PAGES e no `switch` do fim.
+import { marksShown, setMarksShown } from '../roomEvents';
+import { christmasOn, christmasSeason, setChristmasOn } from '../seasonal'; // TEMA DE NATAL
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   api, type AppInfo, type Availability, type CloseAction, type OverlayCfg, type OverlayPos, type OverlayStyle, type Prefs,
@@ -144,6 +146,8 @@ export function Settings({
   const [soundOn, setSoundOn] = useState(() => sfx.isEnabled());
   const [soundVol, setSoundVol] = useState(() => sfx.getVolume());
   const [qNotice, setQNotice] = useState(qualityNoticeOn);
+  const [showMarks, setShowMarks] = useState(marksShown);
+  const [xmasOn, setXmasOn] = useState(christmasOn); // TEMA DE NATAL
 
   useEffect(() => { api.getCloseAction().then(setCloseAction).catch(() => setCloseAction('ask')); }, []);
   useEffect(() => {
@@ -213,6 +217,9 @@ export function Settings({
               <Switch on={qNotice} label="Avisar quando a qualidade mudar"
                 onChange={(v) => { setQNotice(v); try { localStorage.setItem(KEY_QUALITY_NOTICE, v ? '1' : '0'); } catch { /* ignore */ } }} />
             </Row>
+            <Row title="Mostrar desenhos e pings" desc="Rabiscos e pings que as pessoas da sala fazem por cima das telas. Somem sozinhos em poucos segundos. Desligado, você não vê nem faz desenhos.">
+              <Switch on={showMarks} label="Mostrar desenhos e pings" onChange={(v) => { setShowMarks(v); setMarksShown(v); }} />
+            </Row>
             <Row title="Imagem lisa em primeiro lugar" desc="Se a internet oscila, o ArcaCast atrasa a imagem em uma fração de segundo ou baixa a qualidade só para você, para ela não travar. Volta ao normal sozinho." />
           </Group>
           <Group title="Quando aparece “sem caminho direto”">
@@ -235,6 +242,13 @@ export function Settings({
       );
       case 'app': return (
         <>
+          {christmasSeason() && ( /* TEMA DE NATAL */
+            <Group title="Natal">
+              <Row title="Tema de Natal" desc="Neve, luzinhas, gorros e abertura natalina. Fica até 6 de janeiro.">
+                <Switch on={xmasOn} label="Tema de Natal" onChange={(v) => { setXmasOn(v); setChristmasOn(v); }} />
+              </Row>
+            </Group>
+          )}
           <Group title="Ao clicar em fechar (×)">
             <div role="radiogroup" aria-label="Ao clicar em fechar">
               {([

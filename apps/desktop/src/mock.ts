@@ -1,7 +1,35 @@
 // Dados fictícios para pré-visualizar a UI no navegador (`npm run dev`, fora do Tauri).
-import type { AppInfo, AudioApp, Contact, HostStatus, RoomStatus, Target, ViewerStatus } from './api';
+import type { AppInfo, AudioApp, Contact, HostStatus, MarkEvent, RoomChatMsg, RoomStatus, Target, ViewerStatus } from './api';
 
 export const isTauri = '__TAURI_INTERNALS__' in window;
+/** Eventos falsos da sala (chat e desenhos) na prévia do navegador. */
+export const mockBus = new EventTarget();
+const mockEmit = (name: string, detail: unknown) => mockBus.dispatchEvent(new CustomEvent(name, { detail }));
+let roomChat: RoomChatMsg[] = [
+  { from: '2', name: 'Rafa', color: '#6EA8FE', text: 'bora, entrei', at: Date.now() - 240000, mine: false },
+  { from: '1', name: 'Babi', color: '#C792EA', text: 'olha esse link: https://example.com/patch-notes', at: Date.now() - 120000, mine: false },
+];
+let marksAllowed = true;
+
+// `?marks` na URL: a Babi desenha e pinga na tela dela de tempos em tempos, e o Rafa manda mensagens.
+if (!isTauri && location.search.includes('marks')) {
+  let n = 0;
+  setInterval(() => {
+    n++;
+    if (n % 3 === 0) {
+      mockEmit('room-mark', { from: '2', name: 'Rafa', color: '#6EA8FE', stream: '1', mark: { kind: 'ping', x: 20000 + (n * 7000) % 30000, y: 24000 } } satisfies MarkEvent);
+    } else {
+      const stroke = n;
+      const pts: [number, number][] = Array.from({ length: 24 }, (_, i) => [12000 + i * 1500, 40000 + Math.round(Math.sin(i / 3) * 6000)]);
+      mockEmit('room-mark', { from: '1', name: 'Babi', color: '#C792EA', stream: '1', mark: { kind: 'stroke', stroke, points: pts, last: true } } satisfies MarkEvent);
+    }
+    if (n % 5 === 0) {
+      const m: RoomChatMsg = { from: '2', name: 'Rafa', color: '#6EA8FE', text: `mensagem de teste ${n}`, at: Date.now(), mine: false };
+      roomChat = [...roomChat, m];
+      mockEmit('room-chat', m);
+    }
+  }, 2500);
+}
 
 const svg = (body: string, w = 480, h = 270) =>
   `data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">${body}</svg>`)}`;
@@ -225,6 +253,18 @@ export async function mockInvoke(cmd: string, args: Record<string, unknown> = {}
       ch.onmessage({ kind: 'installing' });
       return null;
     }
+    case 'room_extras': return {
+      available: true, capable: [info.id, '1', '2'], marksOff: marksAllowed ? [] : [info.id], myMarksAllowed: marksAllowed, chat: roomChat,
+    };
+    case 'send_room_chat': {
+      const m: RoomChatMsg = { from: info.id, name: info.profile.nick, color: info.profile.color, text: String(args.text).trim(), at: Date.now(), mine: true };
+      roomChat = [...roomChat, m];
+      mockEmit('room-chat', m);
+      return null;
+    }
+    case 'set_marks_allowed': marksAllowed = Boolean(args.allowed); mockEmit('room-extra', null); return null;
+    case 'send_mark': return null;
+    case 'recent_marks': return [];
     case 'get_auto_update': return autoUpdate;
     case 'set_auto_update': autoUpdate = Boolean(args.enabled); return null;
     case 'get_close_action': return closeAction;

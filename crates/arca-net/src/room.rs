@@ -4,15 +4,16 @@
 //! - Qualquer membro aprovado na sala pode iniciar ou parar sua própria transmissão de tela;
 //!   o vídeo flui direto do PC de quem transmite para quem assiste (sem sobrecarregar o anfitrião).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use arca_proto::{
-    Codec, RoomMemberInfo, RoomMsg, RoomSnapshot, RoomStreamInfo, ALPN_ROOM, MAX_CONTROL, MAX_ROOM_STREAMS,
-    PROTOCOL_VERSION, ERR_PASSWORD_REQUIRED, ERR_PASSWORD_WRONG};
+    clean_text, Codec, Mark, RoomExtra, RoomMemberInfo, RoomMsg, RoomSnapshot, RoomStreamInfo, ALPN_ROOM, MAX_CHAT_CHARS,
+    MAX_CONTROL, MAX_MARK_POINTS, MAX_ROOM_STREAMS, PROTOCOL_VERSION, ROOM_CHAT_HISTORY, ROOM_EXTRA_VERSION,
+    ERR_PASSWORD_REQUIRED, ERR_PASSWORD_WRONG};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -21,7 +22,7 @@ use crate::media::{JoinPolicy, JoinRequest};
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
-async fn read_room(recv: &mut RecvStream) -> Result<RoomMsg> {
+async fn read_frame(recv: &mut RecvStream) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
@@ -30,7 +31,78 @@ async fn read_room(recv: &mut RecvStream) -> Result<RoomMsg> {
     }
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await?;
-    RoomMsg::decode(&body)
+    Ok(body)
+}
+
+async fn read_room(recv: &mut RecvStream) -> Result<RoomMsg> {
+    RoomMsg::decode(&read_frame(recv).await?)
+}
+
+async fn write_extra(send: &mut SendStream, msg: &RoomExtra) -> Result<()> {
+    send.write_all(&msg.encode()?).await?;
+    Ok(())
+}
+
+/// Próxima mensagem extra. `Ok(None)` = mensagem que esta versão não conhece (pulada, o stream segue).
+async fn read_extra(recv: &mut RecvStream) -> Result<Option<RoomExtra>> {
+    let body = read_frame(recv).await?;
+    Ok(RoomExtra::decode(&body).ok())
+}
+
+/// Ritmo máximo por pessoa (balde de fichas).
+struct Bucket {
+    tokens: f64,
+    burst: f64,
+    per_sec: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn new(burst: f64, per_sec: f64) -> Self {
+        Self { tokens: burst, burst, per_sec, at: Instant::now() }
+    }
+
+    fn take(&mut self) -> bool {
+        self.tokens = (self.tokens + self.at.elapsed().as_secs_f64() * self.per_sec).min(self.burst);
+        self.at = Instant::now();
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+/// Limites de ritmo de uma pessoa nos extras da sala.
+struct ExtraGates {
+    chat: Bucket,
+    strokes: Bucket,
+    pings: Bucket,
+}
+
+impl ExtraGates {
+    fn new() -> Self {
+        // Chat como nas mensagens entre contatos; traços chegam em pedaços a cada ~40 ms enquanto a
+        // pessoa desenha.
+        Self { chat: Bucket::new(15.0, 2.0), strokes: Bucket::new(80.0, 40.0), pings: Bucket::new(4.0, 1.5) }
+    }
+
+    fn admits(&mut self, msg: &RoomExtra) -> bool {
+        match msg {
+            RoomExtra::Chat { .. } => self.chat.take(),
+            RoomExtra::Mark { mark: Mark::Ping { .. }, .. } => self.pings.take(),
+            RoomExtra::Mark { .. } => self.strokes.take(),
+            _ => true,
+        }
+    }
+}
+
+/// Chat e escolhas de desenho guardados pelo anfitrião (só na memória, somem quando a sala fecha).
+#[derive(Default)]
+struct ExtraState {
+    chat: VecDeque<RoomExtra>,
+    /// Transmissões em que quem transmite desligou desenhos e pings.
+    marks_off: HashSet<[u8; 32]>,
 }
 
 async fn write_room(send: &mut SendStream, msg: &RoomMsg) -> Result<()> {
@@ -52,6 +124,9 @@ pub enum RoomHostEvent {
     JoinRequest(JoinRequest),
     JoinResolved { id: EndpointId },
     Updated(RoomSnapshot),
+    /// Chat, desenho ou ping de outra pessoa (já conferido e com o autor preenchido), ou a lista de quem
+    /// entende os extras.
+    Extra(RoomExtra),
 }
 
 struct Participant {
@@ -62,6 +137,8 @@ struct Participant {
     decoders: Vec<Codec>,
     stream: Mutex<Option<RoomStreamInfo>>,
     tx: mpsc::UnboundedSender<RoomMsg>,
+    /// Stream de extras (chat/desenhos), quando a versão dele entende.
+    extra: Mutex<Option<mpsc::UnboundedSender<RoomExtra>>>,
 }
 
 struct RoomHostInner {
@@ -80,6 +157,7 @@ struct RoomHostInner {
     password: Mutex<Option<String>>,
     /// Erros de senha por pessoa: (quantidade, primeiro erro da janela).
     pw_failures: Mutex<HashMap<EndpointId, (u32, std::time::Instant)>>,
+    extra: Mutex<ExtraState>,
 }
 
 /// Erros de senha permitidos por pessoa antes de bloquear, e por quanto tempo.
@@ -115,6 +193,7 @@ impl RoomHost {
             events: tx,
             password: Mutex::new(None),
             pw_failures: Mutex::new(HashMap::new()),
+            extra: Mutex::default(),
         });
         (Self { inner }, rx)
     }
@@ -123,6 +202,7 @@ impl RoomHost {
         self.inner.approved.lock().unwrap().clear();
         self.inner.banned.lock().unwrap().clear();
         self.inner.pending.lock().unwrap().clear();
+        *self.inner.extra.lock().unwrap() = ExtraState::default();
         self.set_policy(policy);
         self.inner.active.store(true, Ordering::Release);
         self.broadcast_state();
@@ -397,6 +477,7 @@ impl RoomHost {
             decoders,
             stream: Mutex::new(None),
             tx,
+            extra: Mutex::new(None),
         });
         if let Some(old) = self.inner.participants.lock().unwrap().insert(id, part.clone()) {
             old.conn.close(4u32.into(), b"replaced");
@@ -405,9 +486,17 @@ impl RoomHost {
         self.broadcast_state();
 
         let mut rtt_tick = tokio::time::interval(Duration::from_secs(4));
+        let mut extra_started = false;
         let res: Result<()> = async {
             loop {
                 tokio::select! {
+                    // Versões novas abrem um segundo stream para chat e desenhos (as antigas nunca abrem).
+                    bi = conn.accept_bi(), if !extra_started => {
+                        extra_started = true;
+                        if let Ok((s, r)) = bi {
+                            tokio::spawn(self.clone().serve_extra(part.clone(), s, r));
+                        }
+                    }
                     out = rx.recv() => {
                         let Some(m) = out else { break };
                         write_room(&mut send, &m).await?;
@@ -449,11 +538,174 @@ impl RoomHost {
             let mut parts = self.inner.participants.lock().unwrap();
             if parts.get(&id).is_some_and(|p| Arc::ptr_eq(p, &part)) {
                 parts.remove(&id);
+                self.inner.extra.lock().unwrap().marks_off.remove(id.as_bytes());
             }
         }
         let _ = self.inner.events.send(RoomHostEvent::MemberLeft { id, name });
         self.broadcast_state();
         res
+    }
+
+    // ----- extras: chat, desenhos e pings -----
+
+    /// Atende o stream de extras de um participante até ele sair.
+    async fn serve_extra(self, part: Arc<Participant>, mut send: SendStream, mut recv: RecvStream) {
+        match tokio::time::timeout(Duration::from_secs(10), read_extra(&mut recv)).await {
+            Ok(Ok(Some(RoomExtra::Hello { .. }))) => {}
+            _ => return,
+        }
+        if write_extra(&mut send, &RoomExtra::Hello { version: ROOM_EXTRA_VERSION }).await.is_err() {
+            return;
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            // O que já aconteceu na sala: conversa recente e quem desligou os desenhos.
+            let st = self.inner.extra.lock().unwrap();
+            for m in &st.chat {
+                let _ = tx.send(m.clone());
+            }
+            for s in &st.marks_off {
+                let _ = tx.send(RoomExtra::MarksAllowed { stream: *s, allowed: false });
+            }
+        }
+        *part.extra.lock().unwrap() = Some(tx);
+        self.broadcast_capable();
+
+        let mut gates = ExtraGates::new();
+        loop {
+            tokio::select! {
+                out = rx.recv() => {
+                    let Some(m) = out else { break };
+                    if write_extra(&mut send, &m).await.is_err() { break; }
+                }
+                msg = read_extra(&mut recv) => {
+                    match msg {
+                        Ok(Some(m)) => {
+                            if gates.admits(&m) {
+                                self.on_extra(Some(&*part), m);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        *part.extra.lock().unwrap() = None;
+        self.broadcast_capable();
+    }
+
+    /// Manda para todos que entendem extras, menos `except` (quem originou a mensagem).
+    fn relay_extra(&self, msg: &RoomExtra, except: Option<EndpointId>) {
+        for p in self.inner.participants.lock().unwrap().values() {
+            if Some(p.id) == except {
+                continue;
+            }
+            if let Some(tx) = p.extra.lock().unwrap().as_ref() {
+                let _ = tx.send(msg.clone());
+            }
+        }
+    }
+
+    fn broadcast_capable(&self) {
+        let ids = self.capable_ids().iter().map(|i| *i.as_bytes()).collect();
+        let msg = RoomExtra::Capable { ids };
+        self.relay_extra(&msg, None);
+        let _ = self.inner.events.send(RoomHostEvent::Extra(msg));
+    }
+
+    /// Quem entende os extras agora (inclusive o anfitrião).
+    pub fn capable_ids(&self) -> Vec<EndpointId> {
+        let mut ids = vec![self.inner.self_id];
+        for p in self.inner.participants.lock().unwrap().values() {
+            if p.extra.lock().unwrap().is_some() {
+                ids.push(p.id);
+            }
+        }
+        ids
+    }
+
+    /// A transmissão de `id` está no ar nesta sala?
+    fn stream_active(&self, id: &[u8; 32]) -> bool {
+        if *id == *self.inner.self_id.as_bytes() {
+            return self.inner.owner_stream.lock().unwrap().is_some();
+        }
+        EndpointId::from_bytes(id)
+            .ok()
+            .and_then(|e| self.inner.participants.lock().unwrap().get(&e).cloned())
+            .is_some_and(|p| p.stream.lock().unwrap().is_some())
+    }
+
+    /// Mensagem extra de um participante (`Some`) ou do próprio anfitrião (`None`): confere, preenche o
+    /// autor e repassa. O anfitrião não recebe de volta o que ele mesmo mandou (a interface já mostrou).
+    fn on_extra(&self, from: Option<&Participant>, msg: RoomExtra) {
+        let (id, name, color) = match from {
+            Some(p) => (p.id, p.name.clone(), p.color.clone()),
+            None => {
+                let (n, c, _) = self.inner.owner_profile.lock().unwrap().clone();
+                (self.inner.self_id, n, c)
+            }
+        };
+        let out = match msg {
+            RoomExtra::Chat { id: mid, text, .. } => {
+                let text = clean_text(&text, MAX_CHAT_CHARS);
+                if text.is_empty() {
+                    return;
+                }
+                let m = RoomExtra::Chat { from: *id.as_bytes(), name, color, id: mid, text };
+                let mut st = self.inner.extra.lock().unwrap();
+                st.chat.push_back(m.clone());
+                while st.chat.len() > ROOM_CHAT_HISTORY {
+                    st.chat.pop_front();
+                }
+                m
+            }
+            RoomExtra::Mark { stream, mark, .. } => {
+                if !self.stream_active(&stream) || self.inner.extra.lock().unwrap().marks_off.contains(&stream) {
+                    return;
+                }
+                let ok = match &mark {
+                    Mark::Stroke { points, .. } => points.len() <= MAX_MARK_POINTS,
+                    Mark::Ping { .. } | Mark::Clear => true,
+                };
+                if !ok {
+                    return;
+                }
+                RoomExtra::Mark { from: *id.as_bytes(), stream, mark }
+            }
+            RoomExtra::MarksAllowed { allowed, .. } => {
+                // Só quem transmite decide sobre a própria tela.
+                let stream = *id.as_bytes();
+                let mut st = self.inner.extra.lock().unwrap();
+                let changed = if allowed { st.marks_off.remove(&stream) } else { st.marks_off.insert(stream) };
+                if !changed {
+                    return;
+                }
+                RoomExtra::MarksAllowed { stream, allowed }
+            }
+            RoomExtra::Hello { .. } | RoomExtra::Capable { .. } => return,
+        };
+        self.relay_extra(&out, Some(id));
+        if from.is_some() {
+            let _ = self.inner.events.send(RoomHostEvent::Extra(out));
+        }
+    }
+
+    /// O anfitrião manda chat, desenho, ping ou a escolha de permitir desenhos na própria tela.
+    pub fn send_extra(&self, msg: RoomExtra) {
+        if self.is_open() {
+            self.on_extra(None, msg);
+        }
+    }
+
+    /// Conversa da sala até agora (para a interface do anfitrião).
+    pub fn chat_history(&self) -> Vec<RoomExtra> {
+        self.inner.extra.lock().unwrap().chat.iter().cloned().collect()
+    }
+
+    /// Transmissões com desenhos e pings desligados.
+    pub fn marks_off(&self) -> Vec<[u8; 32]> {
+        self.inner.extra.lock().unwrap().marks_off.iter().copied().collect()
     }
 
     fn active_streams_excluding(&self, exclude: EndpointId) -> usize {
@@ -476,6 +728,48 @@ pub enum RoomClientEvent {
     State(RoomSnapshot),
     StreamRejected(String),
     Closed(String),
+    /// O anfitrião entende chat e desenhos (versão nova).
+    ExtraReady,
+    Extra(RoomExtra),
+}
+
+/// Abre o stream de extras com o anfitrião. Um anfitrião antigo nunca responde ao `Hello`: aí o chat e
+/// os desenhos ficam indisponíveis e nada mais muda.
+async fn run_extra(
+    conn: Connection,
+    mut out: mpsc::UnboundedReceiver<RoomExtra>,
+    ev: mpsc::UnboundedSender<RoomClientEvent>,
+    ok: Arc<AtomicBool>,
+) {
+    let Ok((mut send, mut recv)) = conn.open_bi().await else { return };
+    if write_extra(&mut send, &RoomExtra::Hello { version: ROOM_EXTRA_VERSION }).await.is_err() {
+        return;
+    }
+    match tokio::time::timeout(Duration::from_secs(8), read_extra(&mut recv)).await {
+        Ok(Ok(Some(RoomExtra::Hello { .. }))) => {}
+        _ => {
+            tracing::info!("sala: o anfitrião não tem chat nem desenhos (versão antiga)");
+            return;
+        }
+    }
+    ok.store(true, Ordering::Release);
+    let _ = ev.send(RoomClientEvent::ExtraReady);
+    loop {
+        tokio::select! {
+            m = out.recv() => {
+                let Some(m) = m else { break };
+                if write_extra(&mut send, &m).await.is_err() { break; }
+            }
+            msg = read_extra(&mut recv) => {
+                match msg {
+                    Ok(Some(RoomExtra::Hello { .. })) | Ok(None) => {}
+                    Ok(Some(m)) => { let _ = ev.send(RoomClientEvent::Extra(m)); }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    ok.store(false, Ordering::Release);
 }
 
 pub struct RoomClient {
@@ -483,6 +777,8 @@ pub struct RoomClient {
     conn: Connection,
     tx: mpsc::UnboundedSender<RoomMsg>,
     latest: watch::Receiver<Option<RoomSnapshot>>,
+    extra_tx: mpsc::UnboundedSender<RoomExtra>,
+    extra_ok: Arc<AtomicBool>,
 }
 
 impl RoomClient {
@@ -534,6 +830,9 @@ impl RoomClient {
         let (state_tx, state_rx) = watch::channel(Some(initial_snap));
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let conn2 = conn.clone();
+        let (extra_tx, extra_rx) = mpsc::unbounded_channel();
+        let extra_ok = Arc::new(AtomicBool::new(false));
+        tokio::spawn(run_extra(conn.clone(), extra_rx, ev_tx.clone(), extra_ok.clone()));
 
         tokio::spawn(async move {
             loop {
@@ -565,7 +864,20 @@ impl RoomClient {
             let _ = ev_tx.send(RoomClientEvent::Closed(reason));
         });
 
-        Ok((Self { room_id, conn, tx: out_tx, latest: state_rx }, ev_rx))
+        Ok((Self { room_id, conn, tx: out_tx, latest: state_rx, extra_tx, extra_ok }, ev_rx))
+    }
+
+    /// Chat, desenho, ping ou a escolha de permitir desenhos na nossa tela.
+    pub fn send_extra(&self, msg: RoomExtra) -> Result<()> {
+        if !self.extra_ok.load(Ordering::Acquire) {
+            bail!("quem criou esta sala usa uma versão do ArcaCast sem chat e desenhos");
+        }
+        self.extra_tx.send(msg).map_err(|_| anyhow!("desconectado da sala"))
+    }
+
+    /// O anfitrião entende chat e desenhos?
+    pub fn extra_ready(&self) -> bool {
+        self.extra_ok.load(Ordering::Acquire)
     }
 
     pub fn set_stream(&self, stream: Option<RoomStreamInfo>) -> Result<()> {
@@ -637,6 +949,117 @@ mod tests {
             assert!(join(ep_b.clone(), Some("x")).await.is_err());
         }
         assert!(join(ep_b.clone(), Some("segredo")).await.is_err());
+        srv.abort();
+    }
+
+    /// Espera um evento que satisfaça `want` (até 3 s).
+    async fn wait_for(rx: &mut mpsc::UnboundedReceiver<RoomClientEvent>, want: impl Fn(&RoomClientEvent) -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                if want(&ev) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn room_chat_and_marks_are_relayed_checked_and_respect_the_streamer() {
+        let ep_owner = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await;
+        let ep_a = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await;
+        let ep_b = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await;
+        let (room, mut owner_ev) = RoomHost::new(ep_owner.id(), "Owner".into(), "#FF5500".into());
+        room.open(JoinPolicy::Open);
+        let (room_srv, ep_srv) = (room.clone(), ep_owner.clone());
+        let srv = tokio::spawn(async move {
+            while let Some(inc) = ep_srv.accept().await {
+                let r = room_srv.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = inc.await {
+                        let _ = r.handle_connection(conn).await;
+                    }
+                });
+            }
+        });
+        let join = |ep: Endpoint, name: &str| {
+            let (owner, name) = (ep_owner.id(), name.to_string());
+            async move { RoomClient::connect(&ep, owner, name, "#fff".into(), vec![Codec::H264], None, || {}).await.unwrap() }
+        };
+        let (a, mut rx_a) = join(ep_a.clone(), "Alice").await;
+        let (b, mut rx_b) = join(ep_b.clone(), "Bob").await;
+        assert!(wait_for(&mut rx_a, |e| matches!(e, RoomClientEvent::ExtraReady)).await);
+        assert!(wait_for(&mut rx_b, |e| matches!(e, RoomClientEvent::ExtraReady)).await);
+
+        // Chat: o anfitrião preenche o autor (quem manda não consegue se passar por outro) e limpa o texto.
+        a.send_extra(RoomExtra::Chat { from: [9; 32], name: "Falso".into(), color: String::new(), id: 1, text: " oi\u{202E} ".into() })
+            .unwrap();
+        let a_id = *ep_a.id().as_bytes();
+        assert!(wait_for(&mut rx_b, |e| matches!(e, RoomClientEvent::Extra(RoomExtra::Chat { from, name, text, .. })
+            if *from == a_id && name == "Alice" && text == "oi")).await);
+        let mut owner_got = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), owner_ev.recv()).await {
+            if matches!(ev, RoomHostEvent::Extra(RoomExtra::Chat { from, .. }) if from == a_id) {
+                owner_got = true;
+                break;
+            }
+        }
+        assert!(owner_got, "o anfitrião também vê a mensagem");
+        assert_eq!(room.chat_history().len(), 1);
+
+        // Desenho só vale numa transmissão no ar.
+        let owner_stream = *ep_owner.id().as_bytes();
+        let ping = || RoomExtra::Mark { from: [0; 32], stream: owner_stream, mark: Mark::Ping { x: 100, y: 200 } };
+        a.send_extra(ping()).unwrap();
+        assert!(!wait_for(&mut rx_b, |e| matches!(e, RoomClientEvent::Extra(RoomExtra::Mark { .. }))).await);
+        room.set_owner_stream(Some(dummy_stream(ep_owner.id(), "Tela"))).unwrap();
+        a.send_extra(ping()).unwrap();
+        assert!(wait_for(&mut rx_b, |e| matches!(e, RoomClientEvent::Extra(RoomExtra::Mark { from, .. }) if *from == a_id)).await);
+
+        // Quem transmite desliga: o aviso chega a todos e os desenhos param de passar.
+        room.send_extra(RoomExtra::MarksAllowed { stream: [0; 32], allowed: false });
+        assert!(wait_for(&mut rx_a, |e| matches!(e, RoomClientEvent::Extra(RoomExtra::MarksAllowed { allowed: false, stream })
+            if *stream == owner_stream)).await);
+        a.send_extra(ping()).unwrap();
+        assert!(!wait_for(&mut rx_b, |e| matches!(e, RoomClientEvent::Extra(RoomExtra::Mark { .. }))).await);
+
+        a.close();
+        b.close();
+        room.close("fim");
+        srv.abort();
+    }
+
+    /// Anfitrião como na 1.2.0: aceita só o stream de controle e nunca o de extras. O participante novo
+    /// precisa seguir na sala normalmente (só sem chat e desenhos).
+    #[tokio::test]
+    async fn new_participant_still_works_with_an_old_host() {
+        let ep_owner = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await;
+        let ep_a = crate::bind_online(iroh::SecretKey::generate(), vec![ALPN_ROOM.to_vec()]).await;
+        let snap = RoomSnapshot { room_id: *ep_owner.id().as_bytes(), owner_name: "Velho".into(), members: vec![], streams: vec![], common_codecs: vec![Codec::H264] };
+        let (got_tx, mut got_rx) = mpsc::unbounded_channel();
+        let ep_srv = ep_owner.clone();
+        let srv = tokio::spawn(async move {
+            let conn = ep_srv.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            assert!(matches!(read_room(&mut recv).await.unwrap(), RoomMsg::Join { .. }));
+            write_room(&mut send, &RoomMsg::State(snap.clone())).await.unwrap();
+            while let Ok(m) = read_room(&mut recv).await {
+                let _ = got_tx.send(m);
+            }
+            drop(conn);
+        });
+        let (client, _rx) = RoomClient::connect(&ep_a, ep_owner.id(), "A".into(), "#fff".into(), vec![Codec::H264], None, || {})
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!client.extra_ready());
+        assert!(client.send_extra(RoomExtra::Chat { from: [0; 32], name: String::new(), color: String::new(), id: 1, text: "oi".into() }).is_err());
+        // O controle da sala continua passando depois do stream de extras sem resposta.
+        client.set_stream(None).unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(3), got_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(m, RoomMsg::SetStream(None));
+        client.close();
         srv.abort();
     }
 

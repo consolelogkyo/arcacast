@@ -2,6 +2,30 @@
 
 Versão mais nova no topo. O porquê de cada decisão está em `CLAUDE.md` (raiz).
 
+## v1.3.0 (2026-12-19) — Chat da sala, desenhos, pings e tema de Natal
+
+### Sala
+- **Chat da sala** na aba "Chat" da lateral (e no balão da barra da sala, com contagem de não lidas): só quem está na sala vê, fica na memória do anfitrião enquanto a sala existe (últimas 50 mensagens chegam para quem entra) e some quando ela fecha. Texto puro; link tem botão "Copiar link" e não abre sozinho.
+- **Desenhar e pingar sobre a transmissão** (lápis e alvo na barra de cada tela): o traço some ~3,5 s depois de terminar e o ping mostra o nome de quem pingou por ~3 s. Aparece para todos na sala e, para quem transmite, numa janela transparente por cima da tela ou janela transmitida, fora da captura (não entra no vídeo).
+- **Quem transmite desliga** os desenhos na própria tela (ícone de lápis riscado no bloco "Sua tela"); **cada pessoa esconde** em Ajustes > Assistir.
+- Novo canal `RoomExtra` (2º stream na conexão da sala), conferido pelo anfitrião: autor, tamanho, ritmo e caracteres invisíveis. `PROTOCOL_VERSION` continua 5: quem está na 1.2.0 entra normalmente, só não vê chat nem desenhos.
+- Barra de controles da tela quebra linha em vez de cortar quando o bloco é estreito (lado a lado).
+
+### Tema de Natal (temporário, só nesta versão)
+- Abertura natalina (mesmos ~3,3 s): neve, gorro no "A", bola de Natal no lugar do ponto laranja e varal de luzinhas.
+- Luzinhas na barra de título, gorros nos avatares, azevinho no cartão "Transmitir tela", neve atrás do Hub e "Boas festas!" no rodapé. Sem neve na sala.
+- Varal da barra de título sob medida (preso nas duas pontas) e piscando; gorros vestidos nos avatares.
+- Trenó com renas passando pelo Hub de tempos em tempos e na abertura; biscoito de gengibre no rodapé que toca "Jingle Bells" ao ser clicado.
+- Sons natalinos (sininhos e sinos sintetizados) no lugar dos sons de evento, e um "plim" na abertura.
+- Desliga em Ajustes > Aplicativo e some sozinho depois de 6 de janeiro. Para remover do código: `seasonal.ts`.
+
+### Correções de chat e desenhos
+- **App de quem transmite congelava** ao desenhar na própria prévia: a janela de desenhos era criada de dentro de um comando que roda na thread principal. Agora é criada em segundo plano, e os comandos de chat e desenho rodam fora da thread principal.
+
+### Transmissão
+- **AV1/HEVC indisponível na placa** tenta H.264 no modo normal antes de cair para o modo compatível. Antes, o modo compatível (CBR, sem 720p) ficava salvo para a placa.
+- **Codecs anunciados só com decodificação por hardware:** o WebView2 anunciava AV1 mesmo decodificando na CPU.
+
 ## v1.2.0 (2026-12-15) — Imagem lisa em rede ruim, mensagens, status e troca ao vivo
 
 ### Rede

@@ -330,6 +330,7 @@ pub async fn create_room(
     state.room_host.set_password(password);
     state.media.set_room_only(state.room_host.has_password());
     state.room_host.open(pol);
+    crate::room_extra::reset(&state, true);
     let snap = state.room_host.snapshot();
     *state.room_snap.lock().unwrap() = Some(snap.clone());
     Ok(room_snapshot_json(&state, &snap))
@@ -366,6 +367,7 @@ pub async fn join_room(
     let snap = client.snapshot().ok_or("sem estado inicial da sala")?;
     // Só mandamos senha quando a sala pede; se entramos com ela, a sala é trancada.
     state.room_locked.store(locked, Ordering::Release);
+    crate::room_extra::reset(&state, client.extra_ready());
     let ids: Vec<EndpointId> = snap.members.iter().filter_map(|m| EndpointId::from_bytes(&m.id).ok()).collect();
     state.media.set_room_members(ids);
     *state.room_snap.lock().unwrap() = Some(snap.clone());
@@ -390,8 +392,11 @@ pub async fn join_room(
                     let _ = stop_host_internal(&app2, &st).await;
                     let _ = app2.emit("room", json!({"type": "stream-rejected", "reason": reason}));
                 }
+                RoomClientEvent::ExtraReady => crate::room_extra::on_ready(&app2),
+                RoomClientEvent::Extra(msg) => crate::room_extra::on_extra(&app2, msg),
                 RoomClientEvent::Closed(reason) => {
                     *st.room_client.lock().unwrap() = None;
+                    crate::room_extra::reset(&st, false);
                     *st.room_snap.lock().unwrap() = None;
                     st.media.set_room_members(std::iter::empty());
                     let _ = stop_host_internal(&app2, &st).await;
@@ -422,6 +427,7 @@ async fn leave_room_internal(app: &AppHandle, state: &AppState) {
         c.close();
     }
     *state.room_snap.lock().unwrap() = None;
+    crate::room_extra::reset(state, false);
     state.media.set_room_members(std::iter::empty());
     state.room_host.set_password(None);
     state.room_locked.store(false, Ordering::Release);
@@ -576,6 +582,7 @@ pub async fn start_host(app: AppHandle, state: State<'_, AppState>, req: HostReq
         state.room_host.set_contacts(contacts);
         state.room_host.set_password(req.password.clone());
         state.room_host.open(policy_of(&req.policy));
+        crate::room_extra::reset(&state, true);
         *state.room_snap.lock().unwrap() = Some(state.room_host.snapshot());
     }
     let locked = if state.room_host.is_open() {
@@ -625,6 +632,7 @@ pub async fn start_host(app: AppHandle, state: State<'_, AppState>, req: HostReq
     let _ = crate::overlay::ensure_created(&app);
     crate::tray::set_live(&app, true, &title);
     state.sync_my_stream_to_room();
+    crate::room_extra::announce_marks_allowed(&state);
     Ok(())
 }
 
@@ -684,6 +692,7 @@ async fn stop_host_internal(app: &AppHandle, state: &AppState) -> CmdResult<()> 
         tauri::async_runtime::spawn_blocking(move || drop(s)).await.map_err(err)?;
     }
     crate::overlay::destroy(app);
+    crate::marks::destroy(app);
     crate::tray::set_live(app, false, "");
     state.sync_my_stream_to_room();
     Ok(())

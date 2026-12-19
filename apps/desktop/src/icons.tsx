@@ -51,4 +51,6 @@ export const User = (p: P) => <svg {...base} {...p}><circle cx="12" cy="8.5" r="
 export const Help = (p: P) => <svg {...base} {...p}><circle cx="12" cy="12" r="9" /><path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.8.4-1.1.9-1.1 1.8M12 16.8v.2" /></svg>;
 export const Info = (p: P) => <svg {...base} {...p}><circle cx="12" cy="12" r="9" /><path d="M12 11v5.5M12 7.5v.2" /></svg>;
 export const Power = (p: P) => <svg {...base} {...p}><path d="M12 3.5v8M7 6.5a8 8 0 1 0 10 0" /></svg>;
+export const PencilOff = (p: P) => <svg {...base} {...p}><path d="M15.5 4.5l4 4-3.2 3.2M12.3 7.7L4 16v4h4l8.3-8.3" /><path d="M3 3l18 18" /></svg>;
+export const Target = (p: P) => <svg {...base} {...p}><circle cx="12" cy="12" r="7.5" /><circle cx="12" cy="12" r="2.2" fill="currentColor" /><path d="M12 1.8v3M12 19.2v3M1.8 12h3M19.2 12h3" /></svg>;
 export const Pencil = (p: P) => <svg {...base} {...p}><path d="M15.5 4.5l4 4L8 20H4v-4L15.5 4.5z" /><path d="M13.5 6.5l4 4" /></svg>;

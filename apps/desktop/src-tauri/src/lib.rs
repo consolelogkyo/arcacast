@@ -3,7 +3,9 @@
 mod code;
 mod commands;
 mod logging;
+mod marks;
 mod overlay;
+mod room_extra;
 mod single_instance;
 mod social;
 mod state;
@@ -32,6 +34,7 @@ pub fn run() {
             tray::create(&handle)?;
             state::spawn_background(handle.clone());
             overlay::spawn_tracker(handle.clone());
+            marks::spawn_tracker(handle.clone());
             instance_guard.spawn_wakeup_listener(handle);
             Ok(())
         })
@@ -113,6 +116,11 @@ pub fn run() {
             social::read_chat,
             social::clear_chat,
             commands::respond_friend_request,
+            room_extra::room_extras,
+            room_extra::send_room_chat,
+            room_extra::send_mark,
+            room_extra::set_marks_allowed,
+            room_extra::recent_marks,
             commands::show_main,
             commands::get_close_action,
             commands::set_close_action,

@@ -14,6 +14,7 @@ import { UpdateModal } from './components/UpdateModal';
 import { CreateRoomModal, JoinPasswordModal, NotesModal } from './components/Modals';
 import { RELEASE_NOTES } from './releaseNotes';
 import { BootSplash, BOOT_REVEAL_MS, BOOT_TOTAL_MS } from './components/BootSplash';
+import { ChristmasSplash, SleighFlyby, Snow, useChristmas } from './components/Christmas'; // TEMA DE NATAL
 import { Broadcast, Trash } from './icons';
 import { Hub } from './views/Hub';
 import { Setup } from './views/Setup';
@@ -32,6 +33,8 @@ interface Editor { mode: 'new' | 'edit'; commonCodecs?: ('h264' | 'hevc' | 'av1'
 export default function App() {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [booting, setBooting] = useState(true);
+  const xmas = useChristmas(); // TEMA DE NATAL
+  const splash = xmas ? <ChristmasSplash /> : <BootSplash />;
   const [hubReady, setHubReady] = useState(false);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [view, setView] = useState<View>({ kind: 'hub' });
@@ -237,7 +240,7 @@ export default function App() {
 
   // O splash fica na mesma posição da árvore nos dois retornos para não reiniciar a animação
   // quando `appInfo` chega.
-  if (!info) return <div className="app">{booting && <BootSplash />}<TitleBar /></div>;
+  if (!info) return <div className="app">{booting && splash}<TitleBar /></div>;
 
   const live = hostReq !== null;
 
@@ -339,7 +342,7 @@ export default function App() {
 
   return (
     <div className="app">
-      {booting && <BootSplash />}
+      {booting && splash}
 
       <TitleBar
         onSettings={() => setSettings(true)}
@@ -362,6 +365,8 @@ export default function App() {
       />
 
       <div className="main">
+        {xmas && view.kind === 'hub' && <Snow />}
+        {xmas && view.kind === 'hub' && !booting && <SleighFlyby />}
         {view.kind === 'hub' && (
           <Hub
             info={info}

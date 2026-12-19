@@ -111,6 +111,24 @@ export interface HostReq {
   /** Senha da sala aberta junto com a transmissão (vazia = sem senha). */
   password?: string | null;
 }
+/** Mensagem do chat da sala (só na memória enquanto a sala existe). */
+export interface RoomChatMsg { from: string; name: string; color: string; text: string; at: number; mine: boolean }
+/** Desenho ou ping. Coordenadas de 0 a 65535 relativas ao quadro de vídeo. */
+export type MarkData =
+  | { kind: 'stroke'; stroke: number; points: [number, number][]; last: boolean }
+  | { kind: 'ping'; x: number; y: number }
+  | { kind: 'clear' };
+export interface MarkEvent { from: string; name: string; color: string; stream: string; mark: MarkData }
+export interface RoomExtras {
+  /** Quem criou a sala tem uma versão com chat e desenhos. */
+  available: boolean;
+  /** Quem na sala vê o chat e os desenhos (os outros estão numa versão antiga). */
+  capable: string[];
+  /** Transmissões em que quem transmite desligou desenhos e pings. */
+  marksOff: string[];
+  myMarksAllowed: boolean;
+  chat: RoomChatMsg[];
+}
 export interface UpdateInfo { version: string; currentVersion: string; notes: string | null; date: string | null }
 export type UpdateEvent =
   | { kind: 'progress'; downloaded: number; total: number }
@@ -186,6 +204,11 @@ export const api = {
   getAutoUpdate: () => invoke<boolean>('get_auto_update'),
   setAutoUpdate: (enabled: boolean) => invoke<void>('set_auto_update', { enabled }),
   quit: () => invoke<void>('quit_app'),
+  roomExtras: () => invoke<RoomExtras>('room_extras'),
+  sendRoomChat: (text: string) => invoke<void>('send_room_chat', { text }),
+  sendMark: (stream: string, mark: MarkData) => invoke<void>('send_mark', { stream, mark }),
+  setMarksAllowed: (allowed: boolean) => invoke<void>('set_marks_allowed', { allowed }),
+  recentMarks: () => invoke<MarkEvent[]>('recent_marks'),
 };
 
 /** Perfis simplificados de transmissão pensados para uso imediato sem termos técnicos. */

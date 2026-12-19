@@ -16,9 +16,13 @@ import { PasswordField } from '../components/Modals';
 import { AudioPicker } from '../components/AudioPicker';
 import { PathHelp } from '../components/PathHelp';
 import { qualityNoticeOn } from '../components/Settings';
-import { Chat, Clock, Lock, Monitor, UserPlus } from '../icons';
+import { Chat, Clock, Lock, Monitor, PencilOff, UserPlus } from '../icons';
 import { sfx } from '../sfx';
 import { isTauri } from '../mock';
+import { RoomChat } from '../components/RoomChat';
+import { onRoomEvent } from '../roomEvents';
+import type { RoomChatMsg } from '../api';
+import { MarkLayer, MarkTools, marksBlocked, useMarksShown, useMe, useRoomExtras, type MarkTool } from '../components/MarkLayer';
 
 const IDLE_MS = 2600;
 const QUALITY_LABEL: Record<Quality, string> = { original: 'ORIGINAL', medium: '720p', economy: '480p' };
@@ -83,6 +87,11 @@ export function RemoteStreamTile({
   const [notice, setNotice] = useState<string | null>(null);
   const retries = useRef(0);
   const code = stream.streamerCode;
+  const me = useMe();
+  const extras = useRoomExtras();
+  const marksOn = useMarksShown();
+  const [tool, setTool] = useState<MarkTool>(null);
+  const marksWhy = marksBlocked(extras, stream.streamerId, stream.streamerName);
 
   useEffect(() => {
     if (!watching) {
@@ -189,6 +198,10 @@ export function RemoteStreamTile({
   return (
     <div className={`stream-tile ${focused ? 'focused' : ''}`} onDoubleClick={canFocus ? onFocus : undefined}>
       <canvas ref={canvasRef} style={{ display: watching ? 'block' : 'none' }} />
+      {me && marksOn && watching && phase === 'playing' && !waitingPath && (
+        <MarkLayer streamId={stream.streamerId} videoRef={canvasRef} tool={tool} onToolDone={() => setTool(null)} me={me}
+          enabled={!marksWhy} />
+      )}
 
       {inPip && (
         <div className="pip-bar chrome">
@@ -283,6 +296,7 @@ export function RemoteStreamTile({
               </div>
             )}
           </div>
+          {me && marksOn && phase === 'playing' && <MarkTools tool={tool} setTool={setTool} blocked={marksWhy} />}
           {canFocus && (
             <button className="btn sm ghost" onClick={onFocus}>
               {focused ? 'Ver lado a lado' : 'Focar tela'}
@@ -327,6 +341,12 @@ function LocalPreviewTile({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [previewOn, setPreviewOn] = useState(true);
   const [ready, setReady] = useState(false);
+  const extras = useRoomExtras();
+  const marksOn = useMarksShown();
+  const [tool, setTool] = useState<MarkTool>(null);
+  const me = { id: info.id, name: info.profile.nick, color: info.profile.color };
+  const marksAllowed = extras?.myMarksAllowed ?? true;
+  const marksWhy = extras && !extras.available ? 'Quem criou a sala usa uma versão do ArcaCast sem desenhos' : !marksAllowed ? 'Desenhos desligados na sua tela' : null;
 
   const activePreview = previewOn && windowVisible;
   // Reassina a prévia se ela parar de chegar enquanto o encoder está produzindo quadros.
@@ -383,6 +403,9 @@ function LocalPreviewTile({
   return (
     <div className={`stream-tile my-tile ${focused ? 'focused' : ''}`} onDoubleClick={canFocus ? onFocus : undefined}>
       <canvas ref={canvasRef} style={{ display: activePreview ? 'block' : 'none' }} />
+      {marksOn && activePreview && ready && (
+        <MarkLayer streamId={info.id} videoRef={canvasRef} tool={tool} onToolDone={() => setTool(null)} me={me} enabled={!marksWhy} />
+      )}
 
       {!previewOn && (
         <div className="overlay-msg">
@@ -439,6 +462,13 @@ function LocalPreviewTile({
           {previewOn ? <><EyeOff /> Ocultar prévia</> : <><Eye /> Mostrar prévia</>}
         </button>
         <button className="btn sm ghost" onClick={onEdit}><Sliders /> Trocar tela ou áudio</button>
+        {marksOn && activePreview && ready && <MarkTools tool={tool} setTool={setTool} blocked={marksWhy} />}
+        {extras?.available && (
+          <button className={`icon-btn sm mark-tool ${marksAllowed ? '' : 'on'}`} onClick={() => void api.setMarksAllowed(!marksAllowed)}
+            title={marksAllowed ? 'Quem assiste pode desenhar e pingar na sua tela (some em poucos segundos). Clique para não deixar.' : 'Ninguém pode desenhar na sua tela. Clique para deixar de novo.'}>
+            <PencilOff />
+          </button>
+        )}
         {canFocus && (
           <button className="btn sm ghost" onClick={onFocus}>
             {focused ? 'Ver lado a lado' : 'Focar tela'}
@@ -489,8 +519,50 @@ export function Room({
   const [newPassword, setNewPassword] = useState('');
   /** Transmissões abertas em janela separada (streamerId -> código), para levar a outro monitor. */
   const [popped, setPopped] = useState<Record<string, string>>({});
+  const [sideTab, setSideTab] = useState<'people' | 'chat'>('people');
+  const [chat, setChat] = useState<RoomChatMsg[]>([]);
+  const [unread, setUnread] = useState(0);
+  const extras = useRoomExtras();
+  const marksOn = useMarksShown();
 
   const hosting = hostReq !== null;
+  const chatVisible = showSidebar && sideTab === 'chat' && !fullscreen && !pip && windowVisible;
+  const chatVisibleRef = useRef(chatVisible);
+  chatVisibleRef.current = chatVisible;
+  const marksOnRef = useRef(marksOn);
+  marksOnRef.current = marksOn;
+
+  // Chat da sala: começa com o que já foi dito (até 50 mensagens) e acrescenta as novas.
+  useEffect(() => {
+    let lastSound = 0;
+    const un = onRoomEvent('room-chat', (m) => {
+      setChat((c) => [...c.slice(-199), m]);
+      if (m.mine || chatVisibleRef.current) return;
+      setUnread((n) => n + 1);
+      if (Date.now() - lastSound > 1500) { lastSound = Date.now(); sfx.message(); }
+    });
+    api.roomExtras().then((x) => setChat(x.chat)).catch(() => {});
+    return un;
+  }, []);
+  useEffect(() => { if (chatVisible) setUnread(0); }, [chatVisible]);
+
+  // Ping de outra pessoa: um toque curto (no máximo um a cada 1,2 s).
+  useEffect(() => {
+    let last = 0;
+    return onRoomEvent('room-mark', (e) => {
+      if (e.mark.kind !== 'ping' || e.from === info.id || !marksOnRef.current) return;
+      if (Date.now() - last > 1200) { last = Date.now(); sfx.ping(); }
+    });
+  }, [info.id]);
+
+  const openSide = (tab: 'people' | 'chat') => {
+    if (showSidebar && sideTab === tab) {
+      setShowSidebar(false);
+    } else {
+      setSideTab(tab);
+      setShowSidebar(true);
+    }
+  };
 
   useEffect(() => {
     if (hostReq) {
@@ -782,7 +854,11 @@ export function Room({
             </>
           )}
 
-          <button className={`icon-btn sm ${showSidebar ? 'on' : ''}`} title="Participantes e ajustes" onClick={() => setShowSidebar((v) => !v)}>
+          <button className={`icon-btn sm chat-btn ${showSidebar && sideTab === 'chat' ? 'on' : ''}`} title="Chat da sala" onClick={() => openSide('chat')}>
+            <Chat />
+            {unread > 0 && <span className="unread">{unread > 9 ? '9+' : unread}</span>}
+          </button>
+          <button className={`icon-btn sm ${showSidebar && sideTab === 'people' ? 'on' : ''}`} title="Participantes e ajustes" onClick={() => openSide('people')}>
             <Users />
           </button>
 
@@ -966,7 +1042,13 @@ export function Room({
         </section>
 
         {showSidebar && !fullscreen && !pip && (
-          <aside className="room-side">
+          <aside className={`room-side ${sideTab === 'chat' ? 'chat-open' : ''}`}>
+            <div className="side-tabs">
+              <button className={sideTab === 'people' ? 'on' : ''} onClick={() => setSideTab('people')}><Users width={14} /> Pessoas · {members.length || 1}</button>
+              <button className={sideTab === 'chat' ? 'on' : ''} onClick={() => setSideTab('chat')}>
+                <Chat width={14} /> Chat{unread > 0 && <span className="count">{unread > 9 ? '9+' : unread}</span>}
+              </button>
+            </div>
             {isOwner && pending.length > 0 && (
               <div className="section">
                 <div className="label">Pedindo para entrar · {pending.length}</div>
@@ -988,6 +1070,15 @@ export function Room({
               </div>
             )}
 
+            {sideTab === 'chat' ? (
+              <RoomChat
+                messages={chat}
+                onSend={(t) => api.sendRoomChat(t)}
+                blocked={!extras ? null : !extras.available ? 'Quem criou a sala usa uma versão do ArcaCast sem chat. O chat aparece quando a pessoa atualizar.' : null}
+                missing={extras?.available ? members.filter((m) => !extras.capable.includes(m.id)).map((m) => m.name) : []}
+                notify={notify}
+              />
+            ) : (<>
             <div className="section">
               <div className="section-head">
                 <div className="row"><Users width={15} className="dim" /><div className="label">Na sala · {members.length || 1}</div></div>
@@ -1085,6 +1176,7 @@ export function Room({
                 </div>
               </div>
             )}
+            </>)}
           </aside>
         )}
       </div>

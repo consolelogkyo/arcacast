@@ -4,6 +4,7 @@ import { AVATAR_ICONS, AvatarGlyph, formatAvatarToken, parseAvatarToken, type Av
 import { Avatar } from '../components/bits';
 import { StatusPicker, availabilityLabel } from '../components/Social';
 import { Broadcast, Chat, Copy, Pencil, Play, Refresh, Sparkle, Trash, UserPlus, Users } from '../icons';
+import { Gingerbread, useChristmas } from '../components/Christmas'; // TEMA DE NATAL
 
 const COLORS = ['#FF5500', '#E8E9EC', '#6EA8FE', '#7EE0B5', '#F2C94C', '#C792EA', '#FF7A90'];
 
@@ -36,6 +37,7 @@ export function Hub({
   info, booted, contacts, requests, onRespondRequest, inRoom, live, onProfile, onStartStream, onCreateRoom, onReturnRoom, onJoinRoom, onAddContact, onRemoveContact, notify,
   version, notesUnseen, onShowNotes, availability, onAvailability, chats, onOpenChat,
 }: Props) {
+  const xmas = useChristmas(); // TEMA DE NATAL
   const [nick, setNick] = useState(info.profile.nick);
   const [editingAvatar, setEditingAvatar] = useState(false);
   const [joinCode, setJoinCode] = useState('');
@@ -182,6 +184,12 @@ export function Hub({
             <Sparkle width={14} /> Novidades
             {notesUnseen && <span className="notes-dot" aria-label="novidade não vista" />}
           </button>
+          {xmas && ( /* TEMA DE NATAL */
+            <span className="xmas-greet">
+              <Gingerbread />
+              Boas festas!
+            </span>
+          )}
           <span className="app-version">ArcaCast v{version}</span>
         </div>
       </aside>

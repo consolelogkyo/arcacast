@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissões da janela principal",
-  "windows": ["main", "overlay", "pip-*"],
+  "windows": ["main", "overlay", "marks", "pip-*"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",

@@ -87,7 +87,18 @@ fn rect_of(target: &CaptureTarget) -> Option<RECT> {
     }
 }
 
-fn target_in_front(target: &CaptureTarget, overlay: &WebviewWindow) -> bool {
+/// Retângulo exato do que está sendo capturado (o monitor inteiro, não só a área de trabalho).
+pub(crate) fn capture_rect(target: &CaptureTarget) -> Option<RECT> {
+    match target {
+        CaptureTarget::Monitor { handle, .. } => unsafe {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(HMONITOR(*handle as _), &mut mi).as_bool().then_some(mi.rcMonitor)
+        },
+        _ => rect_of(target),
+    }
+}
+
+pub(crate) fn target_in_front(target: &CaptureTarget, overlay: &WebviewWindow) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         let root = GetAncestor(fg, GA_ROOTOWNER);

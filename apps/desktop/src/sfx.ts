@@ -79,6 +79,12 @@ function playNotes(notes: ToneSpec[]) {
   }
 }
 
+/** Saída de áudio já com o volume dos Ajustes (null se o som estiver desligado). Usada pelo tema de Natal. */
+export function audioOut(): { c: AudioContext; vol: number } | null {
+  const c = getCtx();
+  return c ? { c, vol: masterVol } : null;
+}
+
 export const sfx = {
   isEnabled: () => enabled,
   setEnabled: (v: boolean) => {
@@ -154,6 +160,14 @@ export const sfx = {
     playNotes([
       { freq: 880, dur: 0.07, gain: 0.11, type: 'sine' },
       { freq: 1174.7, delay: 0.06, dur: 0.12, gain: 0.11, type: 'sine' },
+    ]);
+  },
+
+  /** Alguém pingou uma tela da sala (curto e baixo). */
+  ping: () => {
+    playNotes([
+      { freq: 1318.5, dur: 0.06, gain: 0.08, type: 'sine' },
+      { freq: 1760, delay: 0.05, dur: 0.1, gain: 0.07, type: 'sine' },
     ]);
   },
 

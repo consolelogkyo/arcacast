@@ -1,0 +1,187 @@
+/* TEMA DE NATAL — temporário, só na 1.3.0 (ver seasonal.ts). Para tirar: apague este arquivo e o import em main.tsx.
+   Tudo aqui vale só com `html.xmas`, menos a abertura, que só é montada quando o tema está ligado. */
+
+:root {
+  --xm-red: #E5383B;
+  --xm-green: #2F9E6B;
+  --xm-gold: #F7C948;
+  --xm-hat: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2064%2064%27%3E%3Cpath%20d%3D%27M9%2047%20C10%2031%2020%2015%2036%2011%20C47%208%2056%2013%2057%2023%20C51%2021%2047%2024%2046%2030%20C45%2035%2046%2041%2049%2047%20Z%27%20fill%3D%27%23E5383B%27%2F%3E%3Cpath%20d%3D%27M36%2011%20C47%208%2056%2013%2057%2023%20C51%2021%2047%2024%2046%2030%20C44%2023%2041%2016%2036%2011%20Z%27%20fill%3D%27%23B3262A%27%2F%3E%3Crect%20x%3D%273%27%20y%3D%2742%27%20width%3D%2758%27%20height%3D%2714%27%20rx%3D%277%27%20fill%3D%27%23F4F4F5%27%2F%3E%3Crect%20x%3D%273%27%20y%3D%2750%27%20width%3D%2758%27%20height%3D%276%27%20rx%3D%273%27%20fill%3D%27%23D9DBE0%27%2F%3E%3Ccircle%20cx%3D%2757%27%20cy%3D%2724%27%20r%3D%276.5%27%20fill%3D%27%23F4F4F5%27%2F%3E%3Ccircle%20cx%3D%2755.5%27%20cy%3D%2722.5%27%20r%3D%272%27%20fill%3D%27%23fff%27%2F%3E%3C%2Fsvg%3E");
+  --xm-holly: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cpath d='M24 27 C19 20 12 17 3 19 C6 21 6 24 4 27 C9 26 11 29 11 33 C14 30 17 31 19 34 C19 30 21 28 24 27 Z' fill='%232F9E6B'/%3E%3Cpath d='M24 27 C29 20 36 17 45 19 C42 21 42 24 44 27 C39 26 37 29 37 33 C34 30 31 31 29 34 C29 30 27 28 24 27 Z' fill='%23257F56'/%3E%3Cpath d='M23 26 C17 22 11 21 6 21' stroke='%23164F36' stroke-width='1' fill='none'/%3E%3Cpath d='M25 26 C31 22 37 21 42 21' stroke='%23164F36' stroke-width='1' fill='none'/%3E%3Ccircle cx='20' cy='25' r='4' fill='%23E5383B'/%3E%3Ccircle cx='28' cy='25' r='4' fill='%23E5383B'/%3E%3Ccircle cx='24' cy='20' r='4' fill='%23C92E31'/%3E%3Ccircle cx='19' cy='24' r='1.2' fill='%23fff' opacity='.7'/%3E%3Ccircle cx='27' cy='24' r='1.2' fill='%23fff' opacity='.7'/%3E%3C/svg%3E");
+}
+
+/* ---------- Abertura natalina (ChristmasSplash; mesmos tempos da BootSplash) ---------- */
+.xmas-splash { background: #0B0D12; }
+.xm-night {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(ellipse 55% 45% at 50% 40%, rgba(255, 85, 0, 0.13), transparent 70%),
+    radial-gradient(ellipse 90% 70% at 50% 0%, rgba(70, 110, 170, 0.16), transparent 70%);
+  opacity: 0; animation: boot-grid-in 1.2s ease-out forwards;
+}
+.xm-wire {
+  fill: none; stroke: #4A5059; stroke-width: 1.4; stroke-dasharray: 1; stroke-dashoffset: 1;
+  animation: boot-draw .9s cubic-bezier(0.65, 0, 0.35, 1) .9s forwards;
+}
+.xm-bulb-cap { fill: #6B717A; opacity: 0; animation: boot-text-in .3s ease-out forwards; }
+.xm-bulb {
+  opacity: 0; transform-box: fill-box; transform-origin: center top;
+  filter: drop-shadow(0 0 5px currentColor);
+  animation: xm-bulb-on .45s cubic-bezier(0.34, 1.56, 0.64, 1) forwards, xm-twinkle .9s ease-in-out infinite alternate;
+}
+.xm-sparkle {
+  fill: #FFF6D6; opacity: 0; transform-box: fill-box; transform-origin: center;
+  filter: drop-shadow(0 0 4px rgba(247, 201, 72, .9));
+  animation: xm-sparkle .9s ease-out forwards;
+}
+/* O ponto laranja desce pelo fio como uma bola de Natal e balança. */
+.xm-ornament {
+  transform-box: view-box; transform-origin: 398px -220px; opacity: 0;
+  animation: xm-ornament-drop .7s cubic-bezier(0.3, 1.4, 0.6, 1) 1.05s forwards, xm-swing 1.6s ease-in-out 1.75s infinite alternate;
+}
+.xm-string { stroke: #8A9099; stroke-width: 5; }
+.xm-hat {
+  opacity: 0; transform-box: fill-box; transform-origin: center bottom;
+  animation: xm-hat-drop .55s cubic-bezier(0.3, 1.5, 0.6, 1) .95s forwards;
+}
+.xmas-splash .boot-segments i:nth-child(odd) { animation-name: xm-seg-red; }
+.xmas-splash .boot-segments i:nth-child(even) { animation-name: xm-seg-green; }
+.xmas-splash .boot-ticker .t3 { color: var(--xm-red); }
+.xmas-splash .boot-wordmark span:nth-child(odd) { color: #fff; }
+
+@keyframes xm-bulb-on {
+  0% { opacity: 0; transform: scale(.3); }
+  100% { opacity: 1; transform: scale(1); }
+}
+/* A animação de piscar começa depois de acender (a opacidade fica entre .45 e 1). */
+@keyframes xm-twinkle { 0% { opacity: 1; } 100% { opacity: .45; } }
+@keyframes xm-sparkle {
+  0% { opacity: 0; transform: scale(.2) rotate(0deg); }
+  40% { opacity: 1; transform: scale(1.15) rotate(30deg); }
+  100% { opacity: 0; transform: scale(.6) rotate(60deg); }
+}
+@keyframes xm-ornament-drop {
+  0% { opacity: 0; transform: translateY(-180px); }
+  30% { opacity: 1; }
+  100% { opacity: 1; transform: translateY(0); }
+}
+@keyframes xm-swing { 0% { transform: rotate(2.2deg); } 100% { transform: rotate(-2.2deg); } }
+@keyframes xm-hat-drop {
+  0% { opacity: 0; transform: translate(-14px, -70px) rotate(-24deg); }
+  40% { opacity: 1; }
+  100% { opacity: 1; transform: translate(0, 0) rotate(-10deg); }
+}
+@keyframes xm-seg-red {
+  0% { background: var(--surface-3); }
+  40% { background: #FF9C9E; box-shadow: 0 0 8px rgba(229, 56, 59, .8); }
+  100% { background: var(--xm-red); box-shadow: 0 0 4px rgba(229, 56, 59, .35); }
+}
+@keyframes xm-seg-green {
+  0% { background: var(--surface-3); }
+  40% { background: #8FE3B8; box-shadow: 0 0 8px rgba(47, 158, 107, .8); }
+  100% { background: var(--xm-green); box-shadow: 0 0 4px rgba(47, 158, 107, .35); }
+}
+
+/* ---------- Neve (abertura e fundo do Hub) ---------- */
+.xm-snow { position: absolute; inset: 0; overflow: hidden; pointer-events: none; z-index: 0; }
+.xm-flake {
+  position: absolute; top: -10px; border-radius: 50%; background: #F4F6FA;
+  animation-name: xm-fall; animation-timing-function: linear; animation-iteration-count: infinite;
+  will-change: transform;
+}
+.xm-snow:not(.splash) .xm-flake { filter: blur(.4px); }
+@keyframes xm-fall {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(var(--drift), calc(100vh + 20px), 0); }
+}
+html.xmas .main > .hub { position: relative; z-index: 1; }
+
+/* ---------- Enfeites fixos ---------- */
+/* Gorro no "A" da barra de título. */
+html.xmas .titlebar .brand { position: relative; }
+html.xmas .titlebar .brand::before {
+  content: ''; position: absolute; left: 14px; top: 3px; width: 13px; height: 13px;
+  background: var(--xm-hat) center / contain no-repeat; transform: rotate(-10deg);
+}
+/* Varal de luzinhas (TitleLights) na área de arrastar: preso nas duas pontas, nunca cortado.
+   Três grupos alternados piscam de verdade (aceso forte com brilho / quase apagado). */
+html.xmas .titlebar .drag { position: relative; align-self: stretch; }
+.xm-lights { position: absolute; inset: 0 6px; pointer-events: none; overflow: visible; }
+.xm-lights svg { display: block; overflow: visible; }
+.xm-lights-wire { fill: none; stroke: #474D57; stroke-width: 1.2; }
+.xm-lights-nail { fill: #5F656E; }
+.xm-lights-cap { fill: #6B717A; }
+.xm-lit { animation: xm-blink 2.1s steps(1, end) infinite; }
+.xm-lit.p1 { animation-delay: -.7s; }
+.xm-lit.p2 { animation-delay: -1.4s; }
+@keyframes xm-blink {
+  0% { opacity: 1; }
+  33.3% { opacity: .08; }
+  66.6% { opacity: .55; }
+}
+
+/* Gorros nos avatares (onde o avatar tem tamanho para isso). A aba branca tem a largura do avatar e
+   cobre a borda de cima dele, como um gorro vestido; o corpo cai para a direita. */
+html.xmas :is(.me-card, .contact, .member, .lobby-member, .chat-person, .request) .avatar { position: relative; overflow: visible; }
+html.xmas :is(.me-card, .contact, .member, .lobby-member, .chat-person, .request) .avatar::after {
+  content: ''; position: absolute; width: 112%; aspect-ratio: 1; left: -6%; top: -66%;
+  background: var(--xm-hat) center / contain no-repeat; transform: rotate(-7deg); transform-origin: 50% 85%;
+  filter: drop-shadow(0 1.5px 1px rgba(0, 0, 0, .35)); pointer-events: none;
+}
+
+/* Raminho de azevinho no cartão "Transmitir tela". */
+html.xmas .hero-cta { position: relative; }
+html.xmas .hero-cta::after {
+  content: ''; position: absolute; right: -8px; top: -14px; width: 40px; height: 40px;
+  background: var(--xm-holly) center / contain no-repeat; transform: rotate(14deg); pointer-events: none;
+}
+
+/* "Boas festas" no rodapé do Hub. */
+html.xmas .hub-foot { flex-wrap: wrap; row-gap: 10px; }
+.xmas-greet { order: -1; flex-basis: 100%; display: flex; align-items: center; justify-content: flex-end; gap: 6px; font-size: 11.5px; color: var(--text-dim); white-space: nowrap; }
+.xmas-greet .xm-cookie svg { width: 24px; height: 29px; }
+
+/* Trenó do Papai Noel: passa pelo alto do Hub de tempos em tempos e uma vez na abertura. */
+.xm-flyby {
+  position: absolute; top: 6px; left: 0; z-index: 3; pointer-events: none; width: 160px;
+  animation: xm-fly 9s linear forwards;
+}
+.xm-flyby svg, .xm-splash-sleigh svg { width: 100%; height: auto; display: block; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, .45)); }
+.xm-bob { animation: xm-bob 1.1s ease-in-out infinite alternate; }
+@keyframes xm-fly {
+  0% { transform: translate3d(calc(100vw + 20px), 34px, 0); }
+  50% { transform: translate3d(calc(50vw - 80px), 6px, 0); }
+  100% { transform: translate3d(-200px, 22px, 0); }
+}
+@keyframes xm-bob { 0% { translate: 0 -2px; } 100% { translate: 0 3px; } }
+.xm-trail { fill: #FFE9A8; animation: xm-twinkle .5s ease-in-out infinite alternate; }
+.xm-splash-sleigh {
+  position: absolute; top: 13%; left: 0; width: 120px; opacity: 0; pointer-events: none;
+  animation: xm-splash-fly 2.6s cubic-bezier(.35, .1, .5, 1) .35s forwards;
+}
+@keyframes xm-splash-fly {
+  0% { opacity: 0; transform: translate3d(calc(100vw + 10px), 30px, 0); }
+  12% { opacity: .95; }
+  85% { opacity: .95; }
+  100% { opacity: 0; transform: translate3d(-160px, -10px, 0); }
+}
+
+/* Biscoito de gengibre no rodapé do Hub. */
+.xm-cookie {
+  border: 0; padding: 0; background: none; cursor: pointer; line-height: 0;
+  transform-origin: 50% 90%; animation: xm-wave 7s ease-in-out infinite;
+}
+.xm-cookie:hover { animation: xm-wave-fast .5s ease-in-out infinite alternate; }
+.xm-cookie svg { filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .4)); }
+.xm-cookie.eaten { opacity: 0; transition: opacity .6s ease 1.5s; }
+@keyframes xm-wave {
+  0%, 86%, 100% { transform: rotate(0); }
+  89% { transform: rotate(-12deg); } 92% { transform: rotate(10deg); } 95% { transform: rotate(-7deg); }
+}
+@keyframes xm-wave-fast { 0% { transform: rotate(-9deg); } 100% { transform: rotate(9deg); } }
+
+/* Windows com "Efeitos de animação" desligados: sem neve, trenó ou luzes piscando. */
+@media (prefers-reduced-motion: reduce) {
+  .xm-snow, .xm-flyby, .xm-splash-sleigh { display: none; }
+  .xm-lit, .xm-cookie { animation: none !important; }
+  .xmas-splash :is(.xm-bulb, .xm-ornament) { animation-iteration-count: 1 !important; }
+}

@@ -31,7 +31,11 @@ export async function probeSupportedCodecs(): Promise<string[]> {
   ];
   for (const [name, codec] of checks) {
     try {
-      const r = await VideoDecoder.isConfigSupported({ codec, codedWidth: 1920, codedHeight: 1080, optimizeForLatency: true });
+      // Só conta decodificação pela placa: o WebView2 decodifica AV1 no processador, e anunciar isso
+      // faria a sala escolher AV1 para quem decodificaria 1080p60 na CPU.
+      const r = await VideoDecoder.isConfigSupported({
+        codec, codedWidth: 1920, codedHeight: 1080, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware',
+      });
       if (r?.supported) out.push(name);
     } catch {
       // Codec não suportado

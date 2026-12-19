@@ -1115,9 +1115,13 @@ fn demote(host: &MediaHost, id: EndpointId, st: &mut AbrViewer, medium_available
 
 /// Cria a camada original no modo pedido; se o encoder recusar, desce os degraus até o software.
 fn build_original(d3d: &D3D, s: &VideoSettings, src: (u32, u32), kbps: u32, mut mode: EncoderMode, low_latency: bool) -> Result<Layer> {
+    // Placa sem encoder do codec pedido (ex.: AV1 numa GTX 1660) não é placa com problema: tenta H.264
+    // no modo normal antes de descer para o compatível. Antes caía direto no compatível, e o app guardava
+    // esse modo para a placa para sempre (CBR, sem 720p).
+    let mut codec_wanted = s.codec;
     loop {
         let soft = mode == EncoderMode::Software;
-        let codec = if mode == EncoderMode::Auto { s.codec } else { VideoCodec::H264 };
+        let codec = if mode == EncoderMode::Auto { codec_wanted } else { VideoCodec::H264 };
         let (w, h) = output_size(src.0, src.1, if soft { s.max_height.min(SOFTWARE_MAX_HEIGHT) } else { s.max_height });
         let fps = if soft { s.fps.min(SOFTWARE_MAX_FPS) } else { s.fps };
         let kbps = if soft { kbps.min(SOFTWARE_MAX_KBPS) } else { kbps };
@@ -1126,6 +1130,10 @@ fn build_original(d3d: &D3D, s: &VideoSettings, src: (u32, u32), kbps: u32, mut 
                 let ll = if l.enc.config.low_latency { " · baixa latência" } else { "" };
                 tracing::info!("encoder: {} · {} · {w}x{h}@{fps} · {kbps} kbps · modo {mode}{ll}", l.enc.info.name, codec.name());
                 return Ok(l);
+            }
+            Err(e) if codec != VideoCodec::H264 => {
+                tracing::warn!("encoder {} indisponível ({e:#}); tentando H.264", codec.name());
+                codec_wanted = VideoCodec::H264;
             }
             Err(e) if !soft => {
                 tracing::warn!("encoder no modo {mode} recusou ({e:#}); tentando o próximo modo");

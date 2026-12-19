@@ -1,6 +1,6 @@
 # CLAUDE.md — Guia de Contexto e Decisões Técnicas do ArcaCast
 
-Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.2.0)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
+Este arquivo documenta as decisões arquiteturais, otimizações e invariantes críticas do **ArcaCast (v1.3.0)** para manter continuidade entre sessões de desenvolvimento (Claude, Antigravity/Gemini, outros agentes ou devs).
 
 > **Regra de handoff:** toda mudança relevante atualiza **este arquivo** (o porquê) e o **`docs/CHANGELOG.md`** (o quê, versão mais nova no topo). Antes de mexer, leia os dois e confirme o estado real compilando e testando (comandos na seção 4).
 
@@ -13,7 +13,7 @@ Este arquivo documenta as decisões arquiteturais, otimizações e invariantes c
 
 ---
 
-## 2. Histórico de Modificações (v0.2 → v1.2.0) e Por Que Foram Feitas
+## 2. Histórico de Modificações (v0.2 → v1.3.0) e Por Que Foram Feitas
 
 ### A. Prévia Local do Host em 60 FPS (Zero-Copy) & Corte de Carga em GPU/CPU (v0.3.0)
 - **Problema na v0.2:** A prévia de quem transmitia era gerada a **1 FPS** copiando a textura nativa inteira (8–33 MB) para RAM com `CopyResource` + `Map(D3D11_MAP_READ)` síncrono dentro da thread crítica `arca-video`, com downscale e JPEG na CPU e Base64 via JSON IPC. Retorno visual travado e *pipeline stalls* de GPU a cada 1 s.
@@ -157,13 +157,50 @@ Pedidos do dono do projeto a partir do uso real. Regra que ele deu para a rede: 
 
 **Testar o app de verdade sozinho:** abra `target/release/arcacast.exe` com `ARCA_PROFILE` e `WEBVIEW2_USER_DATA_FOLDER` próprios e `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=N`; dá para dirigir a tela e chamar os comandos pelo protocolo do DevTools. Apague os perfis de teste depois.
 
+### O. v1.3.0 — Chat da sala, desenhos, pings e tema de Natal
+Pedido do dono do projeto: desenhar e pingar sobre a transmissão (como no Google Meet), **temporário**, desligável por quem transmite e por cada pessoa, e um chat da sala que some quando a sala acaba. Ele também pediu para **mexer só no que é importante** na transmissão: a 1.2.0 está fluida e não pode piorar.
+
+**Duas correções pequenas na transmissão (só elas):**
+- **AV1/HEVC pedido numa placa sem esse encoder (`build_original` em `host.rs`):** antes, a falha descia o modo para `Compat`, e esse modo ficava salvo para a placa (`Store.encoder_modes`), em CBR, H.264 e sem 720p, para sempre. Agora tenta H.264 no modo normal antes de descer de modo. Quem já ficou preso em `Compat` por isso continua assim: o app não sabe distinguir esse caso de uma placa que trava de verdade.
+- **Codecs anunciados (`probeSupportedCodecs` em `player.ts`):** pergunta com `hardwareAcceleration: 'prefer-hardware'`. Sem isso o WebView2 diz que decodifica AV1 mesmo sem placa para isso (decodifica na CPU), e a sala escolhia AV1 para um PC que engasgaria.
+
+**Canal dos extras (`RoomExtra` em `arca-proto`, `room.rs`):**
+- É um **segundo stream QUIC** na conexão da sala (`ALPN_ROOM`), aberto pelo participante depois de entrar, começando com `RoomExtra::Hello`. Nenhuma mensagem nova em `RoomMsg` e `PROTOCOL_VERSION` continua 5: a 1.2.0 entra na sala normalmente. Anfitrião antigo nunca aceita o stream; o participante espera 8 s e marca os extras como indisponíveis (a UI diz que quem criou a sala precisa atualizar). Participante antigo nunca abre o stream e fica fora da lista `Capable` (a UI mostra "Fulano usa uma versão sem chat").
+- Mensagem desconhecida no canal é **pulada**, não derruba a conexão (`read_extra` devolve `None`). Variante nova de `RoomExtra` vai no fim, e o teste `room_extra_roundtrip_and_fixed_order` trava a ordem.
+- **O anfitrião é quem confere tudo:** preenche autor, nome e cor (ninguém escreve em nome de outro), aplica `clean_text` e limites por pessoa (`ExtraGates`: chat 15 seguidas/2 por s, traços 80/40, pings 4/1,5), descarta desenho numa transmissão que não está no ar ou com desenhos desligados, e aceita `MarksAllowed` só sobre a tela do próprio remetente.
+- O histórico (até `ROOM_CHAT_HISTORY` = 50) fica **na memória do anfitrião** enquanto a sala existe e vai para quem entra. Nada em disco nem no log (invariante 10). O app guarda até 100 mensagens na memória e apaga ao sair da sala.
+- **Link não é clicável:** o texto pode ser selecionado e há um botão "Copiar link" (regra de segurança do chat da seção N). Não troque por link que abre o navegador sem rever isso.
+
+**Desenhos e pings:**
+- Coordenadas de 0 a 65535 relativas ao **quadro de vídeo** (`MARK_SCALE`). Assim saem no lugar certo em qualquer tamanho de bloco, na janela PiP e na tela de quem transmite. Na sala, o vídeo usa `object-fit: contain`, e `MarkLayer` calcula a área real da imagem, sem as faixas pretas.
+- O traço vai em pedaços de até 64 pontos a cada ~40 ms. Fica inteiro 2,6 s depois do último ponto e some em 0,9 s; o ping dura 2,8 s com o nome de quem pingou (`markScene.ts`). O `requestAnimationFrame` só roda enquanto há algo na tela.
+- **Quem transmite desliga** pelo ícone de lápis riscado no bloco "Sua tela" (`Store.marks_allowed`, anunciado em `start_host` e quando o canal fica pronto). **Cada pessoa esconde** em Ajustes > Assistir (`localStorage` `arca.marks.show`); desligado, ela também não desenha.
+- Ping de outra pessoa toca um som curto (`sfx.ping`, no máximo um a cada 1,2 s). Mensagem no chat fechado toca `sfx.message`.
+
+**Janela de desenhos sobre a tela de quem transmite (`marks.rs`, `views/MarksOverlay.tsx`):** transparente, sem cliques, `WS_EX_NOACTIVATE` (não rouba o foco de um jogo), sempre no topo e **fora da captura** (`WDA_EXCLUDEFROMCAPTURE`): quem assiste vê o desenho pelo próprio app, não gravado no vídeo. Cobre o monitor inteiro (`rcMonitor`) ou a moldura da janela (`DWMWA_EXTENDED_FRAME_BOUNDS`), as mesmas áreas que o WGC captura. Só é criada no primeiro desenho, só aparece por 6 s depois do último e só com o alvo em primeiro plano. É destruída 90 s sem desenho ou quando a transmissão para. O motivo é não deixar uma janela por cima de jogo em tela cheia o tempo todo, o que pode tirar o jogo do modo de apresentação direto. Câmera não tem janela (o desenho aparece só na prévia). `recent_marks` entrega os últimos 4 s para a janela que acabou de abrir.
+- ⚠️ **Nunca crie janela de dentro de um comando síncrono** (`#[tauri::command] fn` sem `async` roda na thread principal): no Windows o `build()` espera a própria thread principal e o app congela para sempre ("Não está respondendo", sem nada no log). Aconteceu no primeiro teste real, quando quem transmitia desenhou na própria prévia. Por isso `marks::incoming` cria a janela numa tarefa à parte e os comandos de chat e desenho são `async`.
+
+**Tema de Natal (TEMPORÁRIO, só nesta versão):** pedido do dono do projeto para dezembro; a versão seguinte volta ao visual normal.
+- Tudo fica em `seasonal.ts` (chave `XMAS_ENABLED` e período de 1º/dez a 6/jan), `components/Christmas.tsx` (abertura, neve, varal, trenó, biscoito), `xmasSfx.ts` (sons) e `xmas.css` (enfeites, todos sob `html.xmas`). Nas outras telas só há linhas marcadas com o comentário `TEMA DE NATAL` (main.tsx, App.tsx, Hub.tsx, TitleBar.tsx, Settings.tsx). `sfx.ts` ganhou `audioOut()`, genérico, que pode ficar.
+- **Para tirar:** apague os quatro arquivos e as linhas marcadas. Para só desligar: `XMAS_ENABLED = false`. Mesmo sem mexer, some sozinho depois de 6 de janeiro, e cada pessoa desliga em Ajustes > Aplicativo (`localStorage` `arca.xmas`).
+- **Abertura natalina** (`ChristmasSplash`) com os mesmos tempos da normal (`BOOT_REVEAL_MS`/`BOOT_TOTAL_MS`, ~3,3 s): neve, gorro caindo no "A", o ponto laranja descendo num fio como bola de Natal, varal de luzinhas acendendo e a mesma íris. A `BootSplash` normal não foi alterada.
+- **Varal da barra de título (`TitleLights`):** desenhado na largura da área de arrastar (preso por um prego em cada ponta, nunca cortado) e com as lâmpadas piscando em três grupos alternados. O dono do projeto pediu piscar visível, não só um brilho leve.
+- **Gorro dos avatares:** aba branca na largura do avatar cobrindo a borda de cima, como vestido; o dono achou o primeiro (pequeno e solto acima) desconexo.
+- **Trenó com renas:** passa pelo alto do Hub (primeira vez 8 s depois de abrir, depois a cada 1,5 a 2,5 min, nunca com a janela escondida) e uma vez na abertura. Só existe na tela durante o voo.
+- **Biscoito de gengibre** no rodapé do Hub: acena, e clicado leva uma mordida e toca o começo de "Jingle Bells" (domínio público); depois de três mordidas aparece outro.
+- **Sons (`xmasSfx.ts`):** sininhos de trenó (ruído filtrado) e sinos sintetizados substituem os sons de evento com o tema ligado (o de erro continua o normal) e um "plim" toca quando a bola pousa na abertura. Volume e "sem som" dos Ajustes valem.
+- **No app:** luzinhas na área de arrastar da barra de título (não cobrem nada), gorro no "A" da barra, gorros nos avatares maiores (cartão do perfil, contatos, lista da sala, lobby, pedidos), azevinho no cartão "Transmitir tela" e "Boas festas!" no rodapé do Hub. Neve só no Hub, atrás do conteúdo: nunca por cima do vídeo nem na sala.
+- Só `transform`/`opacity` animados; com "Efeitos de animação" do Windows desligados não há neve nem luz piscando. As janelas transparentes (aviso ao vivo e desenhos) nunca recebem a classe.
+
+**Testado:** `cargo test --workspace` (inclui chat e desenhos repassados, autor falsificado, caractere de inversão removido, desenho bloqueado e participante novo com anfitrião antigo) e duas cópias do app de desenvolvimento numa sala real, pelas DevTools: chat nos dois sentidos, histórico ao voltar, desenho e ping chegando com nome e cor, janela de desenhos na posição exata da janela transmitida, excluída da captura e sumindo sozinha, bloqueio por quem transmite e nada de conteúdo no log. **Não testado:** com pessoas de verdade em PCs diferentes, por cima de jogo em tela cheia, e com escala de DPI diferente de 100 %.
+
 ---
 
 ## 3. Invariantes para Modificações Futuras (NÃO QUEBRAR)
 1. **Nunca faça `Map(D3D11_MAP_READ)` de texturas full-res dentro da thread `arca-video`.** Use o bitstream já codificado para prévias ou o `Downscaler` em GPU (`480×270`) fora do caminho crítico.
 2. **Nunca envie vídeo contínuo quando `!arca_net::is_direct(&conn)` após `HOLEPUNCH_GRACE`.** Os relays públicos da n0 servem só para sinalização/controle e *hole punching*.
 3. **Mantenha a compatibilidade do `store.json` (`#[serde(default)]`)** em `%APPDATA%\ArcaCast\store.json` para não apagar contatos.
-4. **Confira permissões Tauri v2 em `apps/desktop/src-tauri/capabilities/default.json`** ao usar `@tauri-apps/api/window` no frontend (ex.: `allow-outer-position` para PiP). Janelas novas criadas pelo frontend precisam de rótulo coberto em `windows` (hoje `main`, `overlay`, `pip-*`).
+4. **Confira permissões Tauri v2 em `apps/desktop/src-tauri/capabilities/default.json`** ao usar `@tauri-apps/api/window` no frontend (ex.: `allow-outer-position` para PiP). Janelas novas criadas pelo frontend precisam de rótulo coberto em `windows` (hoje `main`, `overlay`, `marks`, `pip-*`).
 5. **Protocolo (`crates/arca-proto`) usa `postcard`, que codifica o índice da variante:** variante nova de enum vai sempre no **fim**, e qualquer mudança no fio exige **incrementar `PROTOCOL_VERSION`**. Única exceção aceita: variante nova no fim que só é enviada quando o outro lado optou pelo recurso (ex.: `PasswordRequired` só em sala com senha; `Peer::Chat` só para quem anuncia `PRESENCE_VERSION` ≥ 6); nunca mude campos de structs existentes (`RoomSnapshot`, `Control::Hello`...), isso sempre exige subir a versão.
 6. **Quem espera keyframe precisa pedir um.** Todo caminho que põe um espectador em `resync` deve resultar em `keyframe_needed` (o cooldown protege contra tempestade).
 7. **Não leia/grave código-fonte com `Get-Content`/`Set-Content` do PowerShell 5.1:** eles corrompem UTF-8 (acentos). Use as ferramentas de edição ou `bash`/`node`.

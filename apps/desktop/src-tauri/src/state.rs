@@ -57,6 +57,10 @@ pub struct AppState {
     pub friend_requests: Mutex<Vec<FriendRequestEvent>>,
     /// Conversas com contatos (EndpointId em hex). Só na memória.
     pub chats: Mutex<HashMap<String, crate::social::Chat>>,
+    /// Chat da sala, quem entende os extras e quem desligou os desenhos (só na memória).
+    pub extras: Mutex<crate::room_extra::RoomExtras>,
+    /// Desenhos dos últimos segundos na nossa tela, para a janela que os mostra (pode abrir depois).
+    pub recent_marks: Mutex<std::collections::VecDeque<(std::time::Instant, serde_json::Value)>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -273,6 +277,7 @@ impl AppState {
                         let _ = app4.emit("room-updated", ());
                         crate::tray::set_pending(&app4, None);
                     }
+                    RoomHostEvent::Extra(msg) => crate::room_extra::on_extra(&app4, msg),
                 }
             }
         });
@@ -296,6 +301,8 @@ impl AppState {
             icons: Mutex::new(HashMap::new()),
             friend_requests: Mutex::new(Vec::new()),
             chats: Mutex::default(),
+            extras: Mutex::default(),
+            recent_marks: Mutex::default(),
             room_locked: AtomicBool::new(false),
         })
     }

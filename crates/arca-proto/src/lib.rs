@@ -216,6 +216,58 @@ impl RoomMsg {
 }
 
 // -----------------------------------------------------------------------------
+// Extras da sala: chat, desenhos e pings (segundo stream da conexão `ALPN_ROOM`)
+//
+// Vão num stream bidirecional à parte, aberto por quem entra depois do `Join`. Uma versão antiga nunca
+// abre nem aceita esse stream, então nada muda para ela (por isso o `PROTOCOL_VERSION` não subiu): o
+// participante novo percebe que o anfitrião não respondeu ao `Hello` e só esconde o chat e os desenhos.
+// Mensagem que um lado não conhece é pulada (cada uma tem o tamanho na frente), sem derrubar o stream.
+
+/// Versão dos extras anunciada no `RoomExtra::Hello`.
+pub const ROOM_EXTRA_VERSION: u16 = 1;
+/// Coordenadas de desenho/ping: 0 a `MARK_SCALE` em cada eixo, relativas ao quadro de vídeo.
+pub const MARK_SCALE: u16 = u16::MAX;
+/// Pontos por pedaço de traço.
+pub const MAX_MARK_POINTS: usize = 64;
+/// Mensagens de chat da sala que o anfitrião guarda (só na memória) para quem entra depois.
+pub const ROOM_CHAT_HISTORY: usize = 50;
+
+/// Anotação temporária sobre uma transmissão.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Mark {
+    /// Pedaço de um traço. `stroke` identifica o traço de quem desenha; `last` encerra.
+    Stroke { stroke: u32, points: Vec<[u16; 2]>, last: bool },
+    /// Marcação num ponto ("olha aqui").
+    Ping { x: u16, y: u16 },
+    /// Apaga os traços desta pessoa nesta transmissão.
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RoomExtra {
+    /// Primeira mensagem nos dois sentidos.
+    Hello { version: u16 },
+    /// Mensagem de texto da sala. Quem envia manda `from`/`name`/`color` vazios: o anfitrião preenche.
+    Chat { from: [u8; 32], name: String, color: String, id: u64, text: String },
+    /// Desenho ou ping na transmissão de `stream`. `from` é preenchido pelo anfitrião.
+    Mark { from: [u8; 32], stream: [u8; 32], mark: Mark },
+    /// Quem transmite liga/desliga desenhos e pings na própria tela (`stream` preenchido pelo anfitrião).
+    MarksAllowed { stream: [u8; 32], allowed: bool },
+    /// Anfitrião -> todos: quem na sala entende os extras (os outros não veem chat nem desenhos).
+    Capable { ids: Vec<[u8; 32]> },
+}
+
+impl RoomExtra {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        encode_framed(self)
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        Ok(postcard::from_bytes(body)?)
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Presença entre contatos (`ALPN_CTRL`)
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -389,5 +441,29 @@ mod tests {
         let rbytes = rm.encode().unwrap();
         let rlen = u32::from_le_bytes(rbytes[..4].try_into().unwrap()) as usize;
         assert_eq!(RoomMsg::decode(&rbytes[4..4 + rlen]).unwrap(), rm);
+    }
+
+    #[test]
+    fn room_extra_roundtrip_and_fixed_order() {
+        let all = [
+            RoomExtra::Hello { version: ROOM_EXTRA_VERSION },
+            RoomExtra::Chat { from: [1; 32], name: "kyo".into(), color: "#FF5500".into(), id: 9, text: "oi".into() },
+            RoomExtra::Mark {
+                from: [2; 32],
+                stream: [3; 32],
+                mark: Mark::Stroke { stroke: 7, points: vec![[0, 0], [MARK_SCALE, MARK_SCALE]], last: true },
+            },
+            RoomExtra::Mark { from: [2; 32], stream: [3; 32], mark: Mark::Ping { x: 10, y: 20 } },
+            RoomExtra::MarksAllowed { stream: [3; 32], allowed: false },
+            RoomExtra::Capable { ids: vec![[4; 32]] },
+        ];
+        for m in all {
+            let bytes = m.encode().unwrap();
+            let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            assert_eq!(RoomExtra::decode(&bytes[4..4 + len]).unwrap(), m);
+        }
+        // O índice de cada variante vai no fio: versões diferentes precisam concordar (variante nova só no fim).
+        assert_eq!(RoomExtra::Hello { version: 1 }.encode().unwrap()[4], 0);
+        assert_eq!(RoomExtra::Capable { ids: vec![] }.encode().unwrap()[4], 4);
     }
 }

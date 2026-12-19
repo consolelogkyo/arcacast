@@ -9,6 +9,17 @@ export interface ReleaseNote {
 
 export const RELEASE_NOTES: ReleaseNote[] = [
   {
+    version: '1.3.0',
+    date: '19/12/2026',
+    items: [
+      'Chat da sala: abra a aba "Chat" na lateral para mandar mensagens e links para todo mundo da sala. Nada fica salvo: o chat some quando a sala fecha.',
+      'Desenhe e pingue na tela de quem está transmitindo, com o lápis e o alvo na barra de cada tela. Some sozinho em poucos segundos, e quem transmite também vê, por cima da própria tela.',
+      'Não quer desenhos na sua tela? Clique no lápis riscado no bloco "Sua tela". Para não ver os desenhos dos outros, vá em Ajustes > Assistir.',
+      'Clima de Natal até 6 de janeiro: abertura natalina, luzinhas piscando, neve, gorros, o trenó do Papai Noel passando e sons de sininho. Clique no biscoito do rodapé! Não curtiu? Desligue em Ajustes > Aplicativo.',
+      'Quem ainda está na 1.2.0 continua entrando na sala, mas não vê o chat nem os desenhos.',
+    ],
+  },
+  {
     version: '1.2.0',
     date: '15/12/2026',
     items: [

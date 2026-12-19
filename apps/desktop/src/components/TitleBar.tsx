@@ -1,6 +1,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Chat, Gear, Logo } from '../icons';
 import { isTauri } from '../mock';
+import { TitleLights, useChristmas } from './Christmas'; // TEMA DE NATAL
 
 const win = () => getCurrentWindow();
 const safe = (f: () => unknown) => () => { if (isTauri) void f(); };
@@ -16,12 +17,15 @@ export function TitleBar({
   chats?: { open: boolean; unread: number; toggle: () => void };
   onMockClose?: () => void;
 }) {
+  const xmas = useChristmas(); // TEMA DE NATAL
   return (
     <div className="titlebar">
       <div className="brand" data-tauri-drag-region>
         <Logo /> ArcaCast
       </div>
-      <div className="drag" data-tauri-drag-region onDoubleClick={safe(() => win().toggleMaximize())} />
+      <div className="drag" data-tauri-drag-region onDoubleClick={safe(() => win().toggleMaximize())}>
+        {xmas && <TitleLights /> /* TEMA DE NATAL */}
+      </div>
       <div className="status">{status}</div>
       {chats && (
         <button className={`tb-icon tb-chat ${chats.open ? 'on' : ''}`} title="Conversas" aria-expanded={chats.open} onClick={chats.toggle}>
